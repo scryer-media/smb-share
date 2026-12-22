@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use sha2::{Digest, Sha256};
+use aws_lc_rs::digest::{self, SHA256};
 
 use crate::engine::{Engine, EngineWrite, FileIdentity};
 use crate::error::{ResumeRefusal, ShareError, VerifyFailure};
@@ -118,7 +118,7 @@ pub struct Upload {
     /// Every byte so far, a resumed prefix included.
     taken: u64,
     /// Kept only for a read-back.
-    hash: Option<Sha256>,
+    hash: Option<digest::Context>,
     /// The first failed write. Every later call answers it.
     failed: Option<ShareError>,
     /// Whether the caller holds a checkpoint that names the temporary file.
@@ -304,7 +304,7 @@ async fn deliver(
     dest: &SharePath,
     options: UploadOptions,
     wrote: u64,
-    hash: Option<Sha256>,
+    hash: Option<digest::Context>,
 ) -> Result<Delivered, ShareError> {
     let found = engine.stat(temp).await?;
     if found.size != wrote {
@@ -312,7 +312,7 @@ async fn deliver(
     }
     if let Some(hash) = hash {
         let read = read_whole(engine, temp, wrote).await?;
-        if read.finalize() != hash.finalize() {
+        if read.finish().as_ref() != hash.finish().as_ref() {
             return Err(ShareError::VerifyFailed(VerifyFailure::ContentDiffers));
         }
     }
@@ -334,8 +334,8 @@ async fn read_whole(
     engine: &dyn Engine,
     path: &SharePath,
     wrote: u64,
-) -> Result<Sha256, ShareError> {
-    let mut hash = Sha256::new();
+) -> Result<digest::Context, ShareError> {
+    let mut hash = digest::Context::new(&SHA256);
     let read = hash_range(engine, path, wrote, &mut hash).await?;
     if read != wrote {
         return Err(size_differs(wrote, read));
@@ -347,8 +347,8 @@ async fn hash_prefix(
     engine: &dyn Engine,
     temp: &SharePath,
     checkpoint: &Checkpoint,
-    mut hash: Sha256,
-) -> Result<Sha256, ShareError> {
+    mut hash: digest::Context,
+) -> Result<digest::Context, ShareError> {
     let found = match engine.stat(temp).await {
         Err(ShareError::NotFound) => return Err(refused(ResumeRefusal::Missing)),
         found => found?,
@@ -377,7 +377,7 @@ async fn hash_range(
     engine: &dyn Engine,
     path: &SharePath,
     end: u64,
-    hash: &mut Sha256,
+    hash: &mut digest::Context,
 ) -> Result<u64, ShareError> {
     let step = engine.capabilities().max_read.max(1);
     let mut file = engine.open_read(path).await?;
@@ -407,10 +407,10 @@ fn size_differs(wrote: u64, found: u64) -> ShareError {
     ShareError::VerifyFailed(VerifyFailure::SizeDiffers { wrote, found })
 }
 
-fn hasher(verify: Verify) -> Option<Sha256> {
+fn hasher(verify: Verify) -> Option<digest::Context> {
     match verify {
         Verify::SizeOnly => None,
-        Verify::ReadBack => Some(Sha256::new()),
+        Verify::ReadBack => Some(digest::Context::new(&SHA256)),
     }
 }
 
@@ -428,8 +428,8 @@ fn place_of(
 }
 
 fn temp_seed(name: &ShareName) -> u64 {
-    let digest = Sha256::digest(name.as_str().as_bytes());
-    digest
+    digest::digest(&SHA256, name.as_str().as_bytes())
+        .as_ref()
         .iter()
         .take(8)
         .fold(0, |seed, byte| (seed << 8) | u64::from(*byte))
@@ -517,5 +517,12 @@ mod tests {
             temp_name(0xAB).unwrap().as_str(),
             ".smbshare-00000000000000ab.part"
         );
+    }
+
+    #[test]
+    fn a_destination_always_gets_the_same_first_temporary_name() {
+        let name = ShareName::new("movie.mkv", NamePolicy::Refuse).unwrap();
+        // The first eight bytes of the name's SHA-256.
+        assert_eq!(temp_seed(&name), 0xADEA_38C6_0E98_31C2);
     }
 }

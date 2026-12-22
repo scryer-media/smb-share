@@ -21,11 +21,11 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use async_trait::async_trait;
+use aws_lc_rs::digest::{SHA256, digest};
 use scenarios::{
     PLAIN, READ_BACK, at, entries, every_call_says_the_connection_is_lost, names, path, pattern,
     read_all, released, resume_and_finish, upload_to_checkpoint,
 };
-use sha2::{Digest, Sha256};
 use smb_share::{
     ConnectOptions, Credentials, DialRefused, Dialect, EntryKind, Share, ShareDial, ShareError,
     SharePath, ShareTarget, Stream,
@@ -212,7 +212,8 @@ async fn own_folder(share: &Share, test: &str) -> SharePath {
 }
 
 fn verify_bytes(file: &SharePath, bytes: &[u8]) {
-    let hash: String = Sha256::digest(bytes)
+    let hash: String = digest(&SHA256, bytes)
+        .as_ref()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
@@ -572,4 +573,37 @@ async fn a_read_only_file_stays_until_it_is_cleared() {
         .expect("the file up.sh made: this test needs a server started afresh");
     assert_eq!(found.kind, EntryKind::File);
     scenarios::a_read_only_file_stays_until_it_is_cleared(&share, &file, b"bytes\n").await;
+}
+
+/// `up.sh` puts the file there: zeros but for two markers, one just past 4 GiB and one at the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn offsets_past_four_gibibytes_reach_the_right_bytes() {
+    const FOUR_GIB: u64 = 4 << 30;
+    const END: u64 = 5 << 30;
+    const PAST_FOUR_GIB: &[u8; 16] = b"past four gib 01";
+    const AT_THE_END: &[u8; 16] = b"the last bytes 2";
+
+    let share = connect().await;
+    let file = path("large/file");
+    let found = share.stat(&file).await.expect("the file up.sh made");
+    assert_eq!(found.kind, EntryKind::File);
+    assert_eq!(found.size, END + 16);
+
+    let reader = share.open_read(&file).await.expect("open");
+    assert_eq!(reader.size(), END + 16);
+    assert_eq!(
+        reader.read_at(FOUR_GIB + 1, 16).await.expect("read"),
+        PAST_FOUR_GIB
+    );
+    // Longer than what is left, so the file ends where it should too.
+    assert_eq!(reader.read_at(END, 64).await.expect("read"), AT_THE_END);
+
+    let mut around = vec![0; 64];
+    around[17..33].copy_from_slice(PAST_FOUR_GIB);
+    assert_eq!(
+        reader.read_at(FOUR_GIB - 16, 64).await.expect("read"),
+        around
+    );
+    reader.close().await;
 }

@@ -13,8 +13,9 @@ test-support = []
 
 [dependencies]
 async-trait = "0.1"
-sha2 = "0.11"
-smb2 = { version = "=0.44.0", default-features = false, features = ["tokio"] }
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+# An unreleased smb2 that has the `aws-lc-rs` feature. A published version replaces the path once one exists.
+smb2 = { path = "../smb2/crates/smb2", version = "=0.44.0", default-features = false, features = ["tokio", "aws-lc-rs"] }
 thiserror = "2"
 tokio = { version = "1", features = ["sync", "io-util", "rt", "time"] }
 

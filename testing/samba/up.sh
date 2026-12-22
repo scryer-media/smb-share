@@ -51,4 +51,14 @@ done
   "$engine" exec -i smb-share-rig \
     smbclient //127.0.0.1/media -A /dev/stdin -c 'setmode seed/read-only +r'
 
+# 5 GiB and 16 bytes, sparse: a marker just past 4 GiB and another at the very end.
+"$engine" exec -u rig smb-share-rig sh -ec '
+  mkdir /share/large
+  truncate -s 5368709136 /share/large/file
+  printf "past four gib 01" |
+    dd of=/share/large/file bs=16 seek=4294967297 oflag=seek_bytes conv=notrunc status=none
+  printf "the last bytes 2" |
+    dd of=/share/large/file bs=16 seek=5368709120 oflag=seek_bytes conv=notrunc status=none
+'
+
 echo "smb-share-rig is up on 127.0.0.1:$port, $mode"
