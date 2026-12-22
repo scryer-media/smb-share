@@ -113,7 +113,14 @@ pub(super) async fn open(
         create_contexts: Vec::new(),
     };
     let reply = engine.ask(Command::Create, &request, 1).await?;
-    let opened: CreateResponse = engine.answer(Command::Create, &reply)?;
+    let opened: CreateResponse = match engine.answer(Command::Create, &reply) {
+        // A server names the folder that holds the name; to a caller making
+        // a new file, the name is taken either way.
+        Err(ShareError::IsADirectory) if mode == WorkOpen::CreateNew => {
+            return Err(ShareError::AlreadyExists);
+        }
+        other => other?,
+    };
     Ok(WireWork {
         file: Arc::new(OpenFile {
             engine,
