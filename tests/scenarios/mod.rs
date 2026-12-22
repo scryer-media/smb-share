@@ -1,0 +1,928 @@
+//! What a share must do whichever engine is behind it. Each scenario gets a connected share and
+//! an empty folder of its own.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use smb_share::{
+    Checkpoint, Entry, EntryKind, NamePolicy, NameRefused, Placement, Prefer, ResumeRefusal, Share,
+    ShareError, ShareName, SharePath, UploadOptions, Verify,
+};
+use tokio::task::JoinSet;
+
+pub const PLAIN: UploadOptions = UploadOptions {
+    verify: Verify::SizeOnly,
+    modified: None,
+    replace: false,
+};
+
+pub const READ_BACK: UploadOptions = UploadOptions {
+    verify: Verify::ReadBack,
+    modified: None,
+    replace: false,
+};
+
+pub const REPLACING: UploadOptions = UploadOptions {
+    verify: Verify::SizeOnly,
+    modified: None,
+    replace: true,
+};
+
+pub fn path(text: &str) -> SharePath {
+    SharePath::parse(text, NamePolicy::Refuse).expect("a valid path")
+}
+
+pub fn name(text: &str) -> ShareName {
+    ShareName::new(text, NamePolicy::Refuse).expect("a valid name")
+}
+
+/// `text` below `dir`.
+pub fn at(dir: &SharePath, text: &str) -> SharePath {
+    path(text)
+        .components()
+        .iter()
+        .fold(dir.clone(), |path, name| path.join(name))
+}
+
+/// Bytes that differ from place to place, so that a misplaced block shows.
+pub fn pattern(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut bytes = Vec::with_capacity(len + 8);
+    while bytes.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        bytes.extend_from_slice(&state.to_le_bytes());
+    }
+    bytes.truncate(len);
+    bytes
+}
+
+pub async fn read_all(share: &Share, file: &SharePath) -> Vec<u8> {
+    let handle = share.open_read(file).await.expect("open for reading");
+    let mut bytes = Vec::new();
+    let size = handle.size();
+    while (bytes.len() as u64) < size {
+        let piece = handle
+            .read_at(bytes.len() as u64, 256 * 1024)
+            .await
+            .expect("read");
+        assert!(!piece.is_empty(), "a read inside the file returned nothing");
+        bytes.extend_from_slice(&piece);
+    }
+    handle.close().await;
+    bytes
+}
+
+pub async fn entries(share: &Share, dir: &SharePath) -> BTreeMap<String, Entry> {
+    let mut listing = share.list(dir).await.expect("list");
+    let mut all = BTreeMap::new();
+    while let Some(batch) = listing.next_batch().await.expect("next batch") {
+        assert!(!batch.is_empty(), "an empty batch");
+        for entry in batch {
+            let before = all.insert(entry.name.to_string(), entry);
+            assert!(before.is_none(), "listed twice: {before:?}");
+        }
+    }
+    all
+}
+
+pub async fn names(share: &Share, dir: &SharePath) -> Vec<String> {
+    entries(share, dir).await.into_keys().collect()
+}
+
+fn is_temporary(name: &str) -> bool {
+    name.strip_prefix(".smbshare-")
+        .and_then(|rest| rest.strip_suffix(".part"))
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+pub async fn create_dir_is_exclusive(share: &Share, dir: &SharePath) {
+    let new = at(dir, "new");
+    share.create_dir(&new).await.expect("the first create");
+    assert_eq!(share.create_dir(&new).await, Err(ShareError::AlreadyExists));
+
+    let file = at(dir, "file");
+    share.write_small(&file, b"x").await.expect("write");
+    assert_eq!(
+        share.create_dir(&file).await,
+        Err(ShareError::AlreadyExists)
+    );
+    assert_eq!(
+        share.create_dir(&at(dir, "none/new")).await,
+        Err(ShareError::NotFound)
+    );
+}
+
+pub async fn create_dir_all_makes_what_is_missing(share: &Share, dir: &SharePath) {
+    let deep = at(dir, "a/b/c");
+    share.create_dir_all(&deep).await.expect("create all");
+    share.create_dir_all(&deep).await.expect("create again");
+    assert_eq!(share.stat(&deep).await.expect("stat").kind, EntryKind::Dir);
+    assert_eq!(names(share, &at(dir, "a")).await, ["b"]);
+}
+
+pub async fn an_upload_appears_only_when_finished(share: &Share, dir: &SharePath) {
+    let dest = at(dir, "movie.mkv");
+    let bytes = pattern(300_000, 1);
+    let mut upload = share.upload(&dest, PLAIN).await.expect("start");
+    for chunk in bytes.chunks(70_001) {
+        upload.write(chunk).await.expect("write");
+    }
+    assert_eq!(share.stat(&dest).await, Err(ShareError::NotFound));
+    let during = names(share, dir).await;
+    assert_eq!(during.len(), 1, "{during:?}");
+    assert!(is_temporary(&during[0]), "{during:?}");
+
+    let delivered = upload.finish().await.expect("finish");
+    assert_eq!(delivered.size, 300_000);
+    let found = share.stat(&dest).await.expect("stat");
+    assert_eq!(found.size, 300_000);
+    assert_eq!(found.kind, EntryKind::File);
+    assert!(delivered.identity.is_some());
+    assert_eq!(delivered.identity, found.identity);
+    assert_eq!(names(share, dir).await, ["movie.mkv"]);
+    assert_eq!(read_all(share, &dest).await, bytes);
+}
+
+pub async fn an_empty_upload_is_an_empty_file(share: &Share, dir: &SharePath) {
+    let dest = at(dir, "empty");
+    let upload = share.upload(&dest, READ_BACK).await.expect("start");
+    assert_eq!(upload.finish().await.expect("finish").size, 0);
+    assert_eq!(share.stat(&dest).await.expect("stat").size, 0);
+    assert_eq!(names(share, dir).await, ["empty"]);
+}
+
+pub async fn finish_never_overwrites(share: &Share, dir: &SharePath) {
+    let dest = at(dir, "taken");
+    let mut upload = share.upload(&dest, PLAIN).await.expect("start");
+    upload.write(b"new bytes").await.expect("write");
+    share.write_small(&dest, b"old").await.expect("write small");
+    assert_eq!(upload.finish().await.err(), Some(ShareError::AlreadyExists));
+    assert_eq!(read_all(share, &dest).await, b"old");
+    assert_eq!(names(share, dir).await, ["taken"]);
+}
+
+pub async fn a_replacing_upload_swaps_in(share: &Share, dir: &SharePath) {
+    let dest = at(dir, "file");
+    share.write_small(&dest, b"old").await.expect("write small");
+    let mut upload = share.upload(&dest, REPLACING).await.expect("start");
+    upload.write(b"new bytes").await.expect("write");
+    assert_eq!(read_all(share, &dest).await, b"old");
+    upload.finish().await.expect("finish");
+    assert_eq!(read_all(share, &dest).await, b"new bytes");
+    assert_eq!(names(share, dir).await, ["file"]);
+}
+
+pub async fn read_back_accepts_what_was_written(share: &Share, dir: &SharePath, len: usize) {
+    let dest = at(dir, "checked");
+    let bytes = pattern(len, 2);
+    let mut upload = share.upload(&dest, READ_BACK).await.expect("start");
+    for chunk in bytes.chunks(1_000_003) {
+        upload.write(chunk).await.expect("write");
+    }
+    assert_eq!(upload.finish().await.expect("finish").size, len as u64);
+    assert_eq!(read_all(share, &dest).await, bytes);
+}
+
+/// Nobody else opens a file while it is written.
+pub async fn a_file_being_written_is_in_use(share: &Share, dir: &SharePath) {
+    let dest = at(dir, "file");
+    let (upload, checkpoint) = upload_to_checkpoint(share, &dest, PLAIN, &[1; 10], 10).await;
+    let temp = at(dir, checkpoint.temp.as_str());
+    assert_eq!(share.stat(&temp).await.map(|found| found.size), Ok(10));
+    assert_eq!(share.open_read(&temp).await.err(), Some(ShareError::InUse));
+    assert_eq!(
+        share.resume_upload(&dest, &checkpoint, PLAIN).await.err(),
+        Some(ShareError::InUse)
+    );
+    assert_eq!(share.remove_file(&temp).await, Err(ShareError::InUse));
+    assert_eq!(
+        share.rename_no_replace(&temp, &at(dir, "other")).await,
+        Err(ShareError::InUse)
+    );
+    upload.finish().await.expect("finish");
+    assert_eq!(names(share, dir).await, ["file"]);
+}
+
+pub async fn an_upload_carries_its_modified_time(share: &Share, dir: &SharePath) {
+    let when = UNIX_EPOCH + Duration::from_secs(1_234_567_890);
+    let dest = at(dir, "file");
+    let options = UploadOptions {
+        modified: Some(when),
+        ..PLAIN
+    };
+    let mut upload = share.upload(&dest, options).await.expect("start");
+    upload.write(b"bytes").await.expect("write");
+    upload.finish().await.expect("finish");
+    assert_eq!(share.stat(&dest).await.expect("stat").modified, when);
+
+    let later = when + Duration::from_secs(1);
+    share.set_modified(&dest, later).await.expect("set");
+    assert_eq!(share.stat(&dest).await.expect("stat").modified, later);
+}
+
+/// Writes `bytes` up to a checkpoint at `flushed` and leaves the upload open.
+pub async fn upload_to_checkpoint(
+    share: &Share,
+    dest: &SharePath,
+    options: UploadOptions,
+    bytes: &[u8],
+    flushed: usize,
+) -> (smb_share::Upload, Checkpoint) {
+    let mut upload = share.upload(dest, options).await.expect("start");
+    upload.write(&bytes[..flushed]).await.expect("write");
+    let checkpoint = upload.checkpoint().await.expect("checkpoint");
+    assert_eq!(checkpoint.offset, flushed as u64);
+    assert_eq!(upload.confirmed_bytes(), flushed as u64);
+    (upload, checkpoint)
+}
+
+/// Waits until the server has let go of a file whose upload was dropped or cut off. Until then it
+/// answers `InUse`.
+pub async fn released(share: &Share, file: &SharePath) {
+    loop {
+        match share.open_read(file).await {
+            Ok(handle) => return handle.close().await,
+            Err(ShareError::InUse) => {}
+            Err(error) => panic!("cannot open {file}: {error}"),
+        }
+    }
+}
+
+/// Carries on from a checkpoint that has been through its saved form.
+pub async fn resume_and_finish(
+    share: &Share,
+    dest: &SharePath,
+    checkpoint: &Checkpoint,
+    options: UploadOptions,
+    bytes: &[u8],
+) {
+    let saved = Checkpoint::from_bytes(&checkpoint.to_bytes()).expect("a readable checkpoint");
+    let mut upload = share
+        .resume_upload(dest, &saved, options)
+        .await
+        .expect("resume");
+    assert_eq!(upload.confirmed_bytes(), saved.offset);
+    let rest = usize::try_from(saved.offset).expect("a small offset");
+    for chunk in bytes[rest..].chunks(50_000) {
+        upload.write(chunk).await.expect("write the rest");
+    }
+    let delivered = upload.finish().await.expect("finish");
+    assert_eq!(delivered.size, bytes.len() as u64);
+    assert_eq!(delivered.identity, Some(saved.identity));
+    assert_eq!(read_all(share, dest).await, bytes);
+}
+
+pub async fn a_dropped_upload_can_be_resumed(share: &Share, dir: &SharePath) {
+    let bytes = pattern(400_000, 3);
+    for (file, options) in [("size", PLAIN), ("read-back", READ_BACK)] {
+        let dest = at(dir, file);
+        let (upload, checkpoint) =
+            upload_to_checkpoint(share, &dest, options, &bytes, 150_000).await;
+        drop(upload);
+        released(share, &at(dir, checkpoint.temp.as_str())).await;
+        assert_eq!(
+            share
+                .stat(&at(dir, checkpoint.temp.as_str()))
+                .await
+                .map(|e| e.size),
+            Ok(150_000)
+        );
+        resume_and_finish(share, &dest, &checkpoint, options, &bytes).await;
+    }
+    assert_eq!(names(share, dir).await, ["read-back", "size"]);
+}
+
+pub async fn a_resume_is_refused_when_the_file_is_not_the_one(share: &Share, dir: &SharePath) {
+    let dest = at(dir, "file");
+    let bytes = pattern(1000, 4);
+    let (upload, checkpoint) = upload_to_checkpoint(share, &dest, PLAIN, &bytes, 1000).await;
+    drop(upload);
+    let temp = at(dir, checkpoint.temp.as_str());
+    released(share, &temp).await;
+
+    let further = Checkpoint {
+        offset: 1001,
+        identity: checkpoint.identity,
+        temp: checkpoint.temp.clone(),
+    };
+    assert_eq!(
+        share.resume_upload(&dest, &further, PLAIN).await.err(),
+        Some(ShareError::ResumeRefused(ResumeRefusal::Truncated {
+            length: 1000
+        }))
+    );
+
+    // Kept under another name, so that the new file cannot be given the same identity.
+    share
+        .rename_no_replace(&temp, &at(dir, "aside"))
+        .await
+        .expect("move aside");
+    assert_eq!(
+        share.resume_upload(&dest, &checkpoint, PLAIN).await.err(),
+        Some(ShareError::ResumeRefused(ResumeRefusal::Missing))
+    );
+
+    share.write_small(&temp, &bytes).await.expect("a stand-in");
+    assert_eq!(
+        share.resume_upload(&dest, &checkpoint, PLAIN).await.err(),
+        Some(ShareError::ResumeRefused(ResumeRefusal::Replaced))
+    );
+    assert_eq!(read_all(share, &temp).await, bytes);
+}
+
+pub async fn abort_removes_the_temporary_file(share: &Share, dir: &SharePath) {
+    let mut upload = share.upload(&at(dir, "file"), PLAIN).await.expect("start");
+    upload.write(b"bytes").await.expect("write");
+    assert_eq!(names(share, dir).await.len(), 1);
+    upload.abort().await;
+    assert_eq!(names(share, dir).await, Vec::<String>::new());
+}
+
+pub async fn two_uploads_to_one_name_do_not_meet(share: &Share, dir: &SharePath) {
+    let dest = at(dir, "file");
+    let mut first = share.upload(&dest, PLAIN).await.expect("start");
+    let mut second = share.upload(&dest, PLAIN).await.expect("start another");
+    first.write(b"first").await.expect("write");
+    second.write(b"second").await.expect("write");
+    assert_eq!(names(share, dir).await.len(), 2);
+    first.finish().await.expect("finish");
+    assert_eq!(second.finish().await.err(), Some(ShareError::AlreadyExists));
+    assert_eq!(read_all(share, &dest).await, b"first");
+    assert_eq!(names(share, dir).await, ["file"]);
+}
+
+pub async fn rename_moves_files_and_folders(share: &Share, dir: &SharePath) {
+    share.create_dir(&at(dir, "from")).await.expect("create");
+    share.create_dir(&at(dir, "to")).await.expect("create");
+    share
+        .write_small(&at(dir, "from/file"), b"bytes")
+        .await
+        .expect("write");
+    let before = share.stat(&at(dir, "from/file")).await.expect("stat");
+
+    share
+        .rename_no_replace(&at(dir, "from/file"), &at(dir, "to/moved"))
+        .await
+        .expect("move a file");
+    let after = share.stat(&at(dir, "to/moved")).await.expect("stat");
+    assert_eq!(after.identity, before.identity);
+    assert_eq!(names(share, &at(dir, "from")).await, Vec::<String>::new());
+
+    share
+        .rename_no_replace(&at(dir, "to"), &at(dir, "from/inner"))
+        .await
+        .expect("move a folder");
+    assert_eq!(names(share, dir).await, ["from"]);
+    assert_eq!(
+        read_all(share, &at(dir, "from/inner/moved")).await,
+        b"bytes"
+    );
+    assert_eq!(
+        share
+            .rename_no_replace(&at(dir, "none"), &at(dir, "other"))
+            .await,
+        Err(ShareError::NotFound)
+    );
+}
+
+pub async fn rename_no_replace_keeps_what_is_there(share: &Share, dir: &SharePath) {
+    for file in ["a", "b"] {
+        share
+            .write_small(&at(dir, file), file.as_bytes())
+            .await
+            .expect("write");
+    }
+    for folder in ["c", "d"] {
+        share.create_dir(&at(dir, folder)).await.expect("create");
+    }
+    for (from, to) in [("a", "b"), ("c", "d"), ("a", "c"), ("c", "a")] {
+        assert_eq!(
+            share.rename_no_replace(&at(dir, from), &at(dir, to)).await,
+            Err(ShareError::AlreadyExists),
+            "{from} to {to}"
+        );
+    }
+    assert_eq!(names(share, dir).await, ["a", "b", "c", "d"]);
+    assert_eq!(read_all(share, &at(dir, "a")).await, b"a");
+    assert_eq!(read_all(share, &at(dir, "b")).await, b"b");
+}
+
+pub async fn rename_replace_is_for_files_only(share: &Share, dir: &SharePath) {
+    for file in ["a", "b", "c"] {
+        share
+            .write_small(&at(dir, file), file.as_bytes())
+            .await
+            .expect("write");
+    }
+    share.create_dir(&at(dir, "folder")).await.expect("create");
+
+    share
+        .rename_replace(&at(dir, "a"), &at(dir, "b"))
+        .await
+        .expect("replace");
+    assert_eq!(read_all(share, &at(dir, "b")).await, b"a");
+    share
+        .rename_replace(&at(dir, "b"), &at(dir, "new"))
+        .await
+        .expect("nothing to replace");
+    assert_eq!(names(share, dir).await, ["c", "folder", "new"]);
+
+    for (from, to) in [("c", "folder"), ("folder", "c"), ("folder", "other")] {
+        assert_eq!(
+            share.rename_replace(&at(dir, from), &at(dir, to)).await,
+            Err(ShareError::IsADirectory),
+            "{from} to {to}"
+        );
+    }
+    assert_eq!(names(share, dir).await, ["c", "folder", "new"]);
+}
+
+pub async fn a_hard_link_is_the_same_file(share: &Share, dir: &SharePath) {
+    let (from, to) = (at(dir, "from"), at(dir, "to"));
+    share.write_small(&from, b"bytes").await.expect("write");
+    share.create_dir(&at(dir, "folder")).await.expect("create");
+    share.hard_link(&from, &to).await.expect("link");
+    let identity = share.stat(&from).await.expect("stat").identity;
+    assert!(identity.is_some());
+    assert_eq!(share.stat(&to).await.expect("stat").identity, identity);
+    assert_eq!(read_all(share, &to).await, b"bytes");
+
+    assert_eq!(
+        share.hard_link(&from, &to).await,
+        Err(ShareError::AlreadyExists)
+    );
+    assert_eq!(
+        share.hard_link(&at(dir, "folder"), &at(dir, "x")).await,
+        Err(ShareError::IsADirectory)
+    );
+    assert_eq!(
+        share.hard_link(&at(dir, "none"), &at(dir, "x")).await,
+        Err(ShareError::NotFound)
+    );
+}
+
+pub async fn server_copy_makes_another_file(share: &Share, dir: &SharePath) {
+    let (from, to) = (at(dir, "from"), at(dir, "to"));
+    let bytes = pattern(2_500_000, 5);
+    let mut upload = share.upload(&from, PLAIN).await.expect("start");
+    upload.write(&bytes).await.expect("write");
+    upload.finish().await.expect("finish");
+
+    assert_eq!(share.server_copy(&from, &to).await, Ok(2_500_000));
+    assert_eq!(read_all(share, &to).await, bytes);
+    let (a, b) = (
+        share.stat(&from).await.expect("stat").identity,
+        share.stat(&to).await.expect("stat").identity,
+    );
+    assert!(a.is_some() && b.is_some() && a != b);
+
+    share
+        .write_small(&at(dir, "taken"), b"old")
+        .await
+        .expect("write");
+    assert_eq!(
+        share.server_copy(&from, &at(dir, "taken")).await,
+        Err(ShareError::AlreadyExists)
+    );
+    assert_eq!(read_all(share, &at(dir, "taken")).await, b"old");
+    assert_eq!(
+        share.server_copy(&at(dir, "none"), &at(dir, "x")).await,
+        Err(ShareError::NotFound)
+    );
+    assert_eq!(names(share, dir).await, ["from", "taken", "to"]);
+}
+
+pub async fn place_does_what_was_preferred(share: &Share, dir: &SharePath) {
+    let from = at(dir, "from");
+    share.write_small(&from, b"bytes").await.expect("write");
+    let identity = share.stat(&from).await.expect("stat").identity;
+
+    assert_eq!(
+        share.place(&from, &at(dir, "linked"), Prefer::Link).await,
+        Ok(Placement::Linked)
+    );
+    assert_eq!(
+        share.place(&from, &at(dir, "copied"), Prefer::Copy).await,
+        Ok(Placement::Copied { bytes: 5 })
+    );
+    assert_eq!(
+        share
+            .place(&from, &at(dir, "renamed"), Prefer::Rename)
+            .await,
+        Ok(Placement::Renamed)
+    );
+    let found = entries(share, dir).await;
+    assert_eq!(
+        found.keys().collect::<Vec<_>>(),
+        ["copied", "linked", "renamed"]
+    );
+    assert_eq!(found["linked"].identity, identity);
+    assert_eq!(found["renamed"].identity, identity);
+    assert_ne!(found["copied"].identity, identity);
+    assert_eq!(read_all(share, &at(dir, "copied")).await, b"bytes");
+}
+
+pub async fn place_never_overwrites(share: &Share, dir: &SharePath) {
+    let (from, to) = (at(dir, "from"), at(dir, "to"));
+    share.write_small(&from, b"new").await.expect("write");
+    share.write_small(&to, b"old").await.expect("write");
+    for prefer in [Prefer::Link, Prefer::Rename, Prefer::Copy] {
+        assert_eq!(
+            share.place(&from, &to, prefer).await,
+            Err(ShareError::AlreadyExists)
+        );
+        assert_eq!(read_all(share, &from).await, b"new");
+        assert_eq!(read_all(share, &to).await, b"old");
+    }
+    assert_eq!(names(share, dir).await, ["from", "to"]);
+}
+
+pub async fn small_files_are_capped_and_exclusive(share: &Share, dir: &SharePath) {
+    let file = at(dir, "file");
+    share
+        .write_small(&file, b"0123456789")
+        .await
+        .expect("write");
+    assert_eq!(
+        share.write_small(&file, b"other").await,
+        Err(ShareError::AlreadyExists)
+    );
+    assert_eq!(
+        share.read_small(&file, 10).await.expect("at the cap"),
+        b"0123456789"
+    );
+    assert_eq!(
+        share.read_small(&file, 9).await,
+        Err(ShareError::TooLarge { size: 10, cap: 9 })
+    );
+    assert_eq!(
+        share.read_small(&at(dir, "none"), 9).await,
+        Err(ShareError::NotFound)
+    );
+}
+
+pub async fn write_small_replacing_swaps_in(share: &Share, dir: &SharePath) {
+    let file = at(dir, "file");
+    for bytes in [&b"first"[..], b"second, longer", b"3"] {
+        share
+            .write_small_replacing(&file, bytes)
+            .await
+            .expect("write");
+        assert_eq!(share.read_small(&file, 100).await.expect("read"), bytes);
+        assert_eq!(names(share, dir).await, ["file"]);
+    }
+}
+
+/// Lists a folder of `count` files and one folder, and returns how many batches it took.
+pub async fn a_listing_says_what_stat_says(share: &Share, dir: &SharePath, count: usize) -> usize {
+    assert_eq!(names(share, dir).await, Vec::<String>::new());
+    let mut expected = vec!["a folder".to_owned()];
+    share
+        .create_dir(&at(dir, "a folder"))
+        .await
+        .expect("create");
+    for index in 0..count {
+        let file = format!("file {index:04}");
+        share
+            .write_small(&at(dir, &file), &vec![7; index % 50])
+            .await
+            .expect("write");
+        expected.push(file);
+    }
+
+    let mut listing = share.list(dir).await.expect("list");
+    let mut found = BTreeMap::new();
+    let mut batches = 0;
+    while let Some(batch) = listing.next_batch().await.expect("next batch") {
+        batches += 1;
+        for entry in batch {
+            found.insert(entry.name.to_string(), entry);
+        }
+    }
+    assert_eq!(found.keys().cloned().collect::<Vec<_>>(), expected);
+    for (index, name) in expected.iter().enumerate() {
+        let entry = &found[name];
+        let stat = share.stat(&at(dir, name)).await.expect("stat");
+        assert!(entry.identity.is_some());
+        assert_eq!(entry.identity, stat.identity, "{name}");
+        assert_eq!(entry.modified, stat.modified, "{name}");
+        assert_eq!(entry.kind, stat.kind, "{name}");
+        if index == 0 {
+            assert_eq!(entry.kind, EntryKind::Dir);
+        } else {
+            assert_eq!(entry.kind, EntryKind::File);
+            assert_eq!(entry.size, ((index - 1) % 50) as u64);
+            assert_eq!(stat.size, entry.size);
+        }
+    }
+
+    assert_eq!(
+        share.list(&at(dir, "file 0000")).await.err(),
+        Some(ShareError::NotADirectory)
+    );
+    assert_eq!(
+        share.list(&at(dir, "none")).await.err(),
+        Some(ShareError::NotFound)
+    );
+    batches
+}
+
+pub async fn names_match_in_any_case_and_keep_theirs(share: &Share, dir: &SharePath) {
+    share
+        .write_small(&at(dir, "Été.TXT"), b"bytes")
+        .await
+        .expect("write");
+    assert_eq!(read_all(share, &at(dir, "été.txt")).await, b"bytes");
+    assert_eq!(
+        share.write_small(&at(dir, "ÉTÉ.txt"), b"x").await,
+        Err(ShareError::AlreadyExists)
+    );
+    assert_eq!(names(share, dir).await, ["Été.TXT"]);
+    share
+        .rename_no_replace(&at(dir, "Été.TXT"), &at(dir, "été.txt"))
+        .await
+        .expect("change the case");
+    assert_eq!(names(share, dir).await, ["été.txt"]);
+}
+
+pub async fn reads_return_the_range_asked_for(share: &Share, dir: &SharePath, len: usize) {
+    let file = at(dir, "file");
+    let bytes = pattern(len, 6);
+    let mut upload = share.upload(&file, PLAIN).await.expect("start");
+    upload.write(&bytes).await.expect("write");
+    upload.finish().await.expect("finish");
+
+    let handle = share.open_read(&file).await.expect("open");
+    assert_eq!(handle.size(), len as u64);
+    let end = len as u64;
+    let whole = u32::try_from(len).expect("a small file");
+    for (offset, want) in [
+        (0, 1),
+        (0, 4096),
+        (end - 10, 10),
+        (end - 10, 100),
+        (end, 10),
+        (end + 1000, 10),
+        (12_345, 100_000),
+        (0, whole),
+        (5, 0),
+    ] {
+        let from = usize::try_from(offset).expect("small").min(len);
+        let to = (from + want as usize).min(len);
+        assert_eq!(
+            handle.read_at(offset, want).await.expect("read"),
+            &bytes[from..to],
+            "{want} at {offset}"
+        );
+        assert_eq!(
+            share.read_at(&file, offset, want).await.expect("read"),
+            &bytes[from..to],
+            "{want} at {offset}"
+        );
+    }
+    handle.close().await;
+    assert_eq!(
+        share.open_read(&at(dir, "none")).await.err(),
+        Some(ShareError::NotFound)
+    );
+    assert_eq!(
+        share.open_read(dir).await.err(),
+        Some(ShareError::IsADirectory)
+    );
+}
+
+pub async fn removal_checks_what_it_removes(share: &Share, dir: &SharePath) {
+    let (folder, file) = (at(dir, "folder"), at(dir, "folder/file"));
+    share.create_dir(&folder).await.expect("create");
+    share.write_small(&file, b"x").await.expect("write");
+    assert_eq!(
+        share.remove_empty_dir(&folder).await,
+        Err(ShareError::DirectoryNotEmpty)
+    );
+    assert_eq!(
+        share.remove_empty_dir(&file).await,
+        Err(ShareError::NotADirectory)
+    );
+    assert_eq!(
+        share.remove_file(&folder).await,
+        Err(ShareError::IsADirectory)
+    );
+    share.remove_file(&file).await.expect("remove the file");
+    assert_eq!(share.remove_file(&file).await, Err(ShareError::NotFound));
+    share
+        .remove_empty_dir(&folder)
+        .await
+        .expect("remove the folder");
+    assert_eq!(
+        share.remove_empty_dir(&folder).await,
+        Err(ShareError::NotFound)
+    );
+    assert_eq!(names(share, dir).await, Vec::<String>::new());
+}
+
+/// A file where a folder should be, a folder moved into itself, and the root.
+pub async fn paths_that_make_no_sense_are_refused(share: &Share, dir: &SharePath) {
+    let (file, inside) = (at(dir, "file"), at(dir, "file/inside"));
+    share.write_small(&file, b"x").await.expect("write");
+    assert_eq!(share.stat(&inside).await, Err(ShareError::NotFound));
+    assert_eq!(share.create_dir(&inside).await, Err(ShareError::NotFound));
+    assert_eq!(
+        share.create_dir_all(&inside).await,
+        Err(ShareError::NotADirectory)
+    );
+    assert_eq!(
+        share.create_dir_all(&file).await,
+        Err(ShareError::NotADirectory)
+    );
+
+    let folder = at(dir, "folder");
+    share.create_dir(&folder).await.expect("create");
+    assert_eq!(
+        share
+            .rename_no_replace(&folder, &at(dir, "folder/inside"))
+            .await,
+        Err(ShareError::InUse)
+    );
+    share
+        .rename_no_replace(&file, &file)
+        .await
+        .expect("its own name");
+    assert_eq!(names(share, dir).await, ["file", "folder"]);
+
+    let root = SharePath::root();
+    assert_eq!(
+        share.stat(&root).await,
+        Err(ShareError::NameInvalid(NameRefused::Empty))
+    );
+    assert_eq!(
+        share.create_dir(&root).await,
+        Err(ShareError::AlreadyExists)
+    );
+    assert_eq!(
+        share.upload(&root, PLAIN).await.err(),
+        Some(ShareError::AlreadyExists)
+    );
+    assert_eq!(
+        share.remove_file(&root).await,
+        Err(ShareError::IsADirectory)
+    );
+    assert_eq!(
+        share.remove_empty_dir(&root).await,
+        Err(ShareError::AccessDenied)
+    );
+    assert_eq!(
+        share.rename_no_replace(&root, &at(dir, "x")).await,
+        Err(ShareError::AccessDenied)
+    );
+}
+
+/// `file` carries the read-only attribute and holds `bytes`. Leaves nothing.
+pub async fn a_read_only_file_stays_until_it_is_cleared(
+    share: &Share,
+    file: &SharePath,
+    bytes: &[u8],
+) {
+    let dir = file.parent().expect("a folder");
+    let renamed = at(&dir, "renamed");
+    for _ in 0..2 {
+        assert_eq!(share.remove_file(file).await, Err(ShareError::ReadOnly));
+    }
+    // A rename is no removal, and the attribute goes with the file.
+    share
+        .rename_no_replace(file, &renamed)
+        .await
+        .expect("rename");
+    assert_eq!(share.remove_file(&renamed).await, Err(ShareError::ReadOnly));
+    assert_eq!(read_all(share, &renamed).await, bytes);
+    share.clear_read_only(&renamed).await.expect("clear");
+    share.clear_read_only(&renamed).await.expect("clear again");
+    share.remove_file(&renamed).await.expect("remove");
+    assert_eq!(names(share, &dir).await, Vec::<String>::new());
+}
+
+/// Uploads, links, copies, renames, reads and listings in flight at once on one share.
+pub async fn overlapping_calls_do_not_mix(share: &Share, dir: &SharePath) {
+    const SOURCE: usize = 600_000;
+    let source = at(dir, "source");
+    let bytes = pattern(SOURCE, 7);
+    let mut upload = share.upload(&source, PLAIN).await.expect("start");
+    upload.write(&bytes).await.expect("write");
+    upload.finish().await.expect("finish");
+
+    let handle = std::sync::Arc::new(share.open_read(&source).await.expect("open"));
+    let mut tasks = JoinSet::new();
+    for task in 0..8_u64 {
+        let own = at(dir, &format!("task {task}"));
+        let (writer, reader, scanner) = (
+            share.clone_handle(),
+            share.clone_handle(),
+            share.clone_handle(),
+        );
+        let from = source.clone();
+        tasks.spawn({
+            let own = own.clone();
+            async move {
+                writer.create_dir(&own).await.expect("create");
+                let dest = at(&own, "file");
+                let mine = pattern(200_000, 100 + task);
+                let mut upload = writer.upload(&dest, READ_BACK).await.expect("start");
+                for chunk in mine.chunks(30_000) {
+                    upload.write(chunk).await.expect("write");
+                }
+                upload.finish().await.expect("finish");
+                writer
+                    .rename_no_replace(&dest, &at(&own, "renamed"))
+                    .await
+                    .expect("rename");
+                writer
+                    .hard_link(&from, &at(&own, "link"))
+                    .await
+                    .expect("link");
+                writer
+                    .server_copy(&from, &at(&own, "copy"))
+                    .await
+                    .expect("copy");
+                assert_eq!(read_all(&writer, &at(&own, "renamed")).await, mine);
+                assert_eq!(names(&writer, &own).await, ["copy", "link", "renamed"]);
+            }
+        });
+        let (from, all, handle) = (source.clone(), bytes.clone(), handle.clone());
+        tasks.spawn(async move {
+            for step in 0..20_u64 {
+                let offset = (task * 7919 + step * 28_111) % (SOURCE as u64 - 5000);
+                let range = offset as usize..offset as usize + 5000;
+                assert_eq!(
+                    handle.read_at(offset, 5000).await.expect("read"),
+                    &all[range.clone()]
+                );
+                assert_eq!(
+                    reader.read_at(&from, offset, 5000).await.expect("read"),
+                    &all[range]
+                );
+            }
+        });
+        let scanned = dir.clone();
+        tasks.spawn(async move {
+            for _ in 0..5 {
+                assert_eq!(
+                    entries(&scanner, &scanned).await["source"].size,
+                    SOURCE as u64
+                );
+            }
+        });
+    }
+    while let Some(done) = tasks.join_next().await {
+        done.expect("a task failed");
+    }
+    assert_eq!(names(share, dir).await.len(), 9);
+}
+
+/// Every call on a share whose connection is gone.
+pub async fn every_call_says_the_connection_is_lost(share: &Share, dir: &SharePath) {
+    let (a, b) = (at(dir, "a"), at(dir, "b"));
+    let lost = ShareError::ConnectionLost;
+    let checkpoint = Checkpoint {
+        offset: 0,
+        identity: smb_share::FileIdentity { volume: 1, file: 1 },
+        temp: name("temp"),
+    };
+    assert_eq!(share.free_space().await.err(), Some(lost.clone()));
+    assert_eq!(share.stat(&a).await.err(), Some(lost.clone()));
+    assert_eq!(share.list(dir).await.err(), Some(lost.clone()));
+    assert_eq!(share.create_dir(&a).await.err(), Some(lost.clone()));
+    assert_eq!(share.create_dir_all(&a).await.err(), Some(lost.clone()));
+    assert_eq!(share.remove_file(&a).await.err(), Some(lost.clone()));
+    assert_eq!(share.remove_empty_dir(&a).await.err(), Some(lost.clone()));
+    assert_eq!(
+        share.rename_no_replace(&a, &b).await.err(),
+        Some(lost.clone())
+    );
+    assert_eq!(share.rename_replace(&a, &b).await.err(), Some(lost.clone()));
+    assert_eq!(share.hard_link(&a, &b).await.err(), Some(lost.clone()));
+    assert_eq!(share.server_copy(&a, &b).await.err(), Some(lost.clone()));
+    for prefer in [Prefer::Link, Prefer::Rename, Prefer::Copy] {
+        assert_eq!(share.place(&a, &b, prefer).await.err(), Some(lost.clone()));
+    }
+    assert_eq!(share.read_at(&a, 0, 1).await.err(), Some(lost.clone()));
+    assert_eq!(share.open_read(&a).await.err(), Some(lost.clone()));
+    assert_eq!(share.read_small(&a, 1).await.err(), Some(lost.clone()));
+    assert_eq!(share.write_small(&a, b"x").await.err(), Some(lost.clone()));
+    assert_eq!(
+        share.write_small_replacing(&a, b"x").await.err(),
+        Some(lost.clone())
+    );
+    assert_eq!(
+        share.set_modified(&a, SystemTime::UNIX_EPOCH).await.err(),
+        Some(lost.clone())
+    );
+    assert_eq!(share.clear_read_only(&a).await.err(), Some(lost.clone()));
+    assert_eq!(share.upload(&a, PLAIN).await.err(), Some(lost.clone()));
+    assert_eq!(
+        share.resume_upload(&a, &checkpoint, PLAIN).await.err(),
+        Some(lost)
+    );
+}

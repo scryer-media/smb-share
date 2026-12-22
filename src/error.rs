@@ -1,0 +1,222 @@
+//! Every way a call can fail, as closed types.
+
+use crate::dial::DialRefused;
+use crate::path::NameRefused;
+
+/// Why a call failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ShareError {
+    #[error("no connection to the server: {0}")]
+    Dial(DialRefused),
+    /// The connection is gone. Connect a new share, then retry or resume.
+    #[error("the connection to the server was lost")]
+    ConnectionLost,
+    #[error("the server stopped answering")]
+    ServerUnresponsive,
+    #[error("the server refused the user name or password")]
+    SignInRefused,
+    /// The server offered a guest session in place of the named account.
+    #[error("the server offered a guest session instead of signing in")]
+    GuestRefused,
+    /// Encryption is required and this connection cannot have it.
+    #[error("encryption is required but the server does not offer it")]
+    EncryptionUnavailable,
+    /// A reply failed its signature or could not be decrypted.
+    #[error("a reply from the server failed its integrity check")]
+    Tampered,
+    #[error("access denied")]
+    AccessDenied,
+    #[error("not found")]
+    NotFound,
+    #[error("the name is already taken")]
+    AlreadyExists,
+    #[error("not a folder")]
+    NotADirectory,
+    #[error("is a folder")]
+    IsADirectory,
+    #[error("the folder is not empty")]
+    DirectoryNotEmpty,
+    #[error("the file is in use")]
+    InUse,
+    /// The file carries the read-only attribute, so the server will not
+    /// delete or rename it.
+    #[error("the file is read-only")]
+    ReadOnly,
+    #[error("the share is full")]
+    NoRoom,
+    #[error("the account's quota is used up")]
+    QuotaExceeded,
+    #[error("the name cannot be used: {0}")]
+    NameInvalid(NameRefused),
+    #[error("the server does not support hard links")]
+    LinksUnsupported,
+    #[error("the server does not support copying on the server")]
+    CopyUnsupported,
+    #[error("the two paths are on different volumes")]
+    DifferentShare,
+    #[error("the file is {size} bytes, over the limit of {cap}")]
+    TooLarge { size: u64, cap: u64 },
+    #[error("the uploaded file failed its check: {0}")]
+    VerifyFailed(VerifyFailure),
+    #[error("the upload cannot be resumed: {0}")]
+    ResumeRefused(ResumeRefusal),
+    #[error("the saved checkpoint cannot be read")]
+    CheckpointUnreadable,
+    #[error("the share does not exist on the server")]
+    ShareNotFound,
+    /// A server status with no variant of its own, kept as its number.
+    #[error("the server answered {command:?} with status 0x{status:08X}")]
+    Protocol { command: Command, status: u32 },
+    /// A reply that does not parse.
+    #[error("the server sent a reply that cannot be read")]
+    Malformed,
+}
+
+/// STATUS_INSUFFICIENT_RESOURCES
+const INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
+/// STATUS_INSUFF_SERVER_RESOURCES
+const INSUFF_SERVER_RESOURCES: u32 = 0xC000_0205;
+
+impl ShareError {
+    /// Whether the same work can succeed later with nothing changed by a
+    /// person: after a fresh connection, or once the server has room to answer.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Dial(refused) => match refused {
+                DialRefused::Unreachable | DialRefused::RouteDown | DialRefused::Refused => true,
+                DialRefused::NameNotFound => false,
+            },
+            Self::ConnectionLost | Self::ServerUnresponsive => true,
+            Self::Protocol { command: _, status } => {
+                matches!(*status, INSUFFICIENT_RESOURCES | INSUFF_SERVER_RESOURCES)
+            }
+            Self::SignInRefused
+            | Self::GuestRefused
+            | Self::EncryptionUnavailable
+            | Self::Tampered
+            | Self::AccessDenied
+            | Self::NotFound
+            | Self::AlreadyExists
+            | Self::NotADirectory
+            | Self::IsADirectory
+            | Self::DirectoryNotEmpty
+            | Self::InUse
+            | Self::ReadOnly
+            | Self::NoRoom
+            | Self::QuotaExceeded
+            | Self::NameInvalid(_)
+            | Self::LinksUnsupported
+            | Self::CopyUnsupported
+            | Self::DifferentShare
+            | Self::TooLarge { .. }
+            | Self::VerifyFailed(_)
+            | Self::ResumeRefused(_)
+            | Self::CheckpointUnreadable
+            | Self::ShareNotFound
+            | Self::Malformed => false,
+        }
+    }
+}
+
+/// How a finished upload differs from what was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum VerifyFailure {
+    #[error("{wrote} bytes were written and the server holds {found}")]
+    SizeDiffers { wrote: u64, found: u64 },
+    #[error("the server holds different bytes")]
+    ContentDiffers,
+}
+
+/// Why an upload cannot carry on from its checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ResumeRefusal {
+    #[error("the partial file is gone")]
+    Missing,
+    #[error("another file is in its place")]
+    Replaced,
+    #[error("the server does not say which file it is")]
+    IdentityUnavailable,
+    #[error("the partial file is only {length} bytes")]
+    Truncated { length: u64 },
+}
+
+/// The request a server status answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Command {
+    Negotiate,
+    SessionSetup,
+    TreeConnect,
+    Create,
+    Close,
+    Flush,
+    Read,
+    Write,
+    QueryDirectory,
+    QueryInfo,
+    SetInfo,
+    Ioctl,
+    Other,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every variant once, with the answer it must give. A new variant fails
+    /// to compile in `is_retryable` before it can be missed here.
+    #[test]
+    fn retryable_is_what_a_later_attempt_can_fix() {
+        let retryable = [
+            ShareError::Dial(DialRefused::Unreachable),
+            ShareError::Dial(DialRefused::RouteDown),
+            ShareError::Dial(DialRefused::Refused),
+            ShareError::ConnectionLost,
+            ShareError::ServerUnresponsive,
+            ShareError::Protocol {
+                command: Command::Write,
+                status: INSUFFICIENT_RESOURCES,
+            },
+            ShareError::Protocol {
+                command: Command::Write,
+                status: INSUFF_SERVER_RESOURCES,
+            },
+        ];
+        for error in retryable {
+            assert!(error.is_retryable(), "{error:?}");
+        }
+        let settled = [
+            ShareError::Dial(DialRefused::NameNotFound),
+            ShareError::SignInRefused,
+            ShareError::GuestRefused,
+            ShareError::EncryptionUnavailable,
+            ShareError::Tampered,
+            ShareError::AccessDenied,
+            ShareError::NotFound,
+            ShareError::AlreadyExists,
+            ShareError::NotADirectory,
+            ShareError::IsADirectory,
+            ShareError::DirectoryNotEmpty,
+            ShareError::InUse,
+            ShareError::ReadOnly,
+            ShareError::NoRoom,
+            ShareError::QuotaExceeded,
+            ShareError::NameInvalid(NameRefused::Empty),
+            ShareError::LinksUnsupported,
+            ShareError::CopyUnsupported,
+            ShareError::DifferentShare,
+            ShareError::TooLarge { size: 2, cap: 1 },
+            ShareError::VerifyFailed(VerifyFailure::ContentDiffers),
+            ShareError::ResumeRefused(ResumeRefusal::Missing),
+            ShareError::CheckpointUnreadable,
+            ShareError::ShareNotFound,
+            ShareError::Protocol {
+                command: Command::Create,
+                status: 0xC000_0001,
+            },
+            ShareError::Malformed,
+        ];
+        for error in settled {
+            assert!(!error.is_retryable(), "{error:?}");
+        }
+    }
+}

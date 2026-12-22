@@ -1,0 +1,29 @@
+[package]
+name = "smb-share"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "Place and manage files on an SMB share over a connection the caller dials"
+
+[features]
+default = []
+# Exposes `MemoryShare`, an in-process share for tests.
+test-support = []
+
+[dependencies]
+async-trait = "0.1"
+sha2 = "0.11"
+smb2 = { version = "=0.44.0", default-features = false, features = ["tokio"] }
+thiserror = "2"
+tokio = { version = "1", features = ["sync", "io-util", "rt", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

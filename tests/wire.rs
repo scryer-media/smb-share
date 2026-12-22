@@ -1,0 +1,575 @@
+//! The behaviour of a share, against the Samba server in `testing/samba`.
+//!
+//! Every test is ignored unless asked for, and needs the server that `up.sh` starts:
+//!
+//! ```text
+//! SMB_SHARE_ADDR=127.0.0.1:14452 SMB_SHARE_PASS_FILE=<file> SMB_SHARE_MODE=signed \
+//!   cargo test --locked --test wire -- --ignored --nocapture
+//! ```
+//!
+//! Lines that start with `VERIFY` say what the server should hold; `verify.sh` checks them.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod scenarios;
+
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+
+use async_trait::async_trait;
+use scenarios::{
+    PLAIN, READ_BACK, at, entries, every_call_says_the_connection_is_lost, names, path, pattern,
+    read_all, released, resume_and_finish, upload_to_checkpoint,
+};
+use sha2::{Digest, Sha256};
+use smb_share::{
+    ConnectOptions, Credentials, DialRefused, Dialect, EntryKind, Share, ShareDial, ShareError,
+    SharePath, ShareTarget, Stream,
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+
+const USER: &str = "rig";
+const SHARE: &str = "media";
+
+fn setting(key: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| {
+        panic!("{key} is not set: start testing/samba/up.sh and see the top of tests/wire.rs")
+    })
+}
+
+fn address() -> SocketAddr {
+    setting("SMB_SHARE_ADDR")
+        .parse()
+        .expect("SMB_SHARE_ADDR must be an address and port")
+}
+
+fn password() -> String {
+    std::fs::read_to_string(setting("SMB_SHARE_PASS_FILE"))
+        .expect("SMB_SHARE_PASS_FILE must name a readable file")
+        .trim()
+        .to_owned()
+}
+
+/// Whether the server was started to require encryption, or to offer none.
+fn encrypted() -> bool {
+    match setting("SMB_SHARE_MODE").as_str() {
+        "signed" => false,
+        "encrypted" => true,
+        other => panic!("SMB_SHARE_MODE is {other}, not signed or encrypted"),
+    }
+}
+
+fn credentials() -> Credentials {
+    Credentials::new(USER, password(), "")
+}
+
+fn target(share: &str) -> ShareTarget {
+    let address = address();
+    ShareTarget {
+        host: address.ip().to_string(),
+        port: address.port(),
+        share: share.to_owned(),
+    }
+}
+
+fn options(require_encryption: bool) -> ConnectOptions {
+    ConnectOptions {
+        require_encryption,
+        max_frame_bytes: 16 * 1024 * 1024,
+    }
+}
+
+/// Cuts a connection at the moment a test chooses.
+#[derive(Default)]
+struct Switch {
+    cut: AtomicBool,
+    reader: Mutex<Option<Waker>>,
+}
+
+impl Switch {
+    fn cut(&self) {
+        self.cut.store(true, Ordering::SeqCst);
+        if let Some(reader) = self.reader.lock().unwrap().take() {
+            reader.wake();
+        }
+    }
+
+    fn is_cut(&self) -> bool {
+        self.cut.load(Ordering::SeqCst)
+    }
+}
+
+struct Wire {
+    tcp: TcpStream,
+    switch: Arc<Switch>,
+}
+
+impl AsyncRead for Wire {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        *self.switch.reader.lock().unwrap() = Some(cx.waker().clone());
+        if self.switch.is_cut() {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+        }
+        Pin::new(&mut self.tcp).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Wire {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.switch.is_cut() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        Pin::new(&mut self.tcp).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_shutdown(cx)
+    }
+}
+
+/// Dials the address the test was given, and only that.
+#[derive(Default)]
+struct Dial {
+    switch: Arc<Switch>,
+}
+
+#[async_trait]
+impl ShareDial for Dial {
+    async fn dial(&self, target: &ShareTarget) -> Result<Box<dyn Stream>, DialRefused> {
+        let address = address();
+        assert_eq!(target.host, address.ip().to_string());
+        assert_eq!(target.port, address.port());
+        let tcp = TcpStream::connect(address)
+            .await
+            .map_err(|_| DialRefused::Unreachable)?;
+        tcp.set_nodelay(true)
+            .map_err(|_| DialRefused::Unreachable)?;
+        Ok(Box::new(Wire {
+            tcp,
+            switch: Arc::clone(&self.switch),
+        }))
+    }
+}
+
+async fn connect_to(share: &str) -> Share {
+    Share::connect(
+        Arc::new(Dial::default()),
+        target(share),
+        credentials(),
+        options(encrypted()),
+    )
+    .await
+    .expect("connect")
+}
+
+async fn connect() -> Share {
+    connect_to(SHARE).await
+}
+
+async fn connect_with_switch() -> (Share, Arc<Switch>) {
+    let switch = Arc::new(Switch::default());
+    let share = Share::connect(
+        Arc::new(Dial {
+            switch: Arc::clone(&switch),
+        }),
+        target(SHARE),
+        credentials(),
+        options(encrypted()),
+    )
+    .await
+    .expect("connect");
+    (share, switch)
+}
+
+/// A folder no other test and no earlier run has.
+async fn own_folder(share: &Share, test: &str) -> SharePath {
+    for number in 0.. {
+        let dir = path(&format!("{test}-{number}"));
+        match share.create_dir(&dir).await {
+            Ok(()) => return dir,
+            Err(ShareError::AlreadyExists) => {}
+            Err(error) => panic!("cannot create {dir}: {error}"),
+        }
+    }
+    unreachable!("the numbers do not end")
+}
+
+fn verify_bytes(file: &SharePath, bytes: &[u8]) {
+    let hash: String = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    println!("VERIFY sha256 {hash} {file}");
+}
+
+fn verify_links(file: &SharePath, count: u64) {
+    println!("VERIFY links {count} {file}");
+}
+
+fn verify_inode(file: &SharePath, inode: u64) {
+    println!("VERIFY inode {inode} {file}");
+}
+
+/// One test per scenario that needs only a share and an empty folder.
+macro_rules! scenarios {
+    ($($name:ident $(($($extra:expr),+))?;)+) => {$(
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "needs the Samba rig"]
+        async fn $name() {
+            let share = connect().await;
+            let dir = own_folder(&share, stringify!($name)).await;
+            scenarios::$name(&share, &dir $($(, $extra)+)?).await;
+            share.close().await;
+        }
+    )+};
+}
+
+scenarios! {
+    create_dir_is_exclusive;
+    create_dir_all_makes_what_is_missing;
+    an_upload_appears_only_when_finished;
+    an_empty_upload_is_an_empty_file;
+    finish_never_overwrites;
+    a_replacing_upload_swaps_in;
+    read_back_accepts_what_was_written(30_000_000);
+    an_upload_carries_its_modified_time;
+    a_file_being_written_is_in_use;
+    a_dropped_upload_can_be_resumed;
+    a_resume_is_refused_when_the_file_is_not_the_one;
+    abort_removes_the_temporary_file;
+    two_uploads_to_one_name_do_not_meet;
+    rename_moves_files_and_folders;
+    rename_no_replace_keeps_what_is_there;
+    rename_replace_is_for_files_only;
+    a_hard_link_is_the_same_file;
+    server_copy_makes_another_file;
+    place_does_what_was_preferred;
+    place_never_overwrites;
+    small_files_are_capped_and_exclusive;
+    write_small_replacing_swaps_in;
+    names_match_in_any_case_and_keep_theirs;
+    reads_return_the_range_asked_for(20_000_000);
+    removal_checks_what_it_removes;
+    paths_that_make_no_sense_are_refused;
+    overlapping_calls_do_not_mix;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn a_long_listing_comes_in_batches() {
+    let share = connect().await;
+    let dir = own_folder(&share, "a_long_listing").await;
+    let batches = scenarios::a_listing_says_what_stat_says(&share, &dir, 1500).await;
+    println!("1501 entries in {batches} batches");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn the_server_holds_what_was_placed() {
+    let share = connect().await;
+    let dir = own_folder(&share, "the_server_holds").await;
+    let bytes = pattern(10_000_000, 11);
+    let (file, link, copy) = (at(&dir, "file"), at(&dir, "link"), at(&dir, "copy"));
+    let mut upload = share.upload(&file, READ_BACK).await.expect("start");
+    for chunk in bytes.chunks(777_777) {
+        upload.write(chunk).await.expect("write");
+    }
+    let delivered = upload.finish().await.expect("finish");
+    share.hard_link(&file, &link).await.expect("link");
+    share.server_copy(&file, &copy).await.expect("copy");
+    for placed in [&file, &link, &copy] {
+        verify_bytes(placed, &bytes);
+    }
+    let inode = delivered.identity.expect("an identity").file;
+    verify_inode(&file, inode);
+    verify_inode(&link, inode);
+    verify_links(&file, 2);
+    verify_links(&copy, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn an_upload_resumes_after_the_connection_is_cut() {
+    let bytes = pattern(12_000_000, 12);
+    for (file, options) in [("size", PLAIN), ("read-back", READ_BACK)] {
+        let (share, switch) = connect_with_switch().await;
+        let dir = own_folder(&share, "after_a_cut").await;
+        let dest = at(&dir, file);
+        let (mut upload, checkpoint) =
+            upload_to_checkpoint(&share, &dest, options, &bytes, 5_000_000).await;
+        // Some of this may reach the server. None of it was flushed.
+        upload
+            .write(&bytes[5_000_000..9_000_000])
+            .await
+            .expect("write");
+        switch.cut();
+        assert_eq!(
+            upload.finish().await.err(),
+            Some(ShareError::ConnectionLost)
+        );
+        every_call_says_the_connection_is_lost(&share, &dir).await;
+
+        let again = connect().await;
+        assert_eq!(again.stat(&dest).await, Err(ShareError::NotFound));
+        released(&again, &at(&dir, checkpoint.temp.as_str())).await;
+        resume_and_finish(&again, &dest, &checkpoint, options, &bytes).await;
+        assert_eq!(names(&again, &dir).await, [file]);
+        verify_bytes(&dest, &bytes);
+        verify_links(&dest, 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn a_cut_connection_ends_open_files_and_listings_too() {
+    let (share, switch) = connect_with_switch().await;
+    let dir = own_folder(&share, "a_cut").await;
+    share
+        .write_small(&at(&dir, "a"), b"x")
+        .await
+        .expect("write");
+    let reader = share.open_read(&at(&dir, "a")).await.expect("open");
+    let mut listing = share.list(&dir).await.expect("list");
+    let sibling = share.clone_handle();
+    switch.cut();
+    assert_eq!(reader.read_at(0, 1).await, Err(ShareError::ConnectionLost));
+    assert_eq!(
+        listing.next_batch().await.err(),
+        Some(ShareError::ConnectionLost)
+    );
+    every_call_says_the_connection_is_lost(&sibling, &dir).await;
+}
+
+/// Polls `future` up to `polls` times, each when it asks to be, then drops it unfinished.
+async fn cancel_after<F: Future>(polls: usize, future: F) {
+    let mut future = pin!(future);
+    let mut left = polls;
+    std::future::poll_fn(|cx| {
+        if left == 0 {
+            return Poll::Ready(());
+        }
+        left -= 1;
+        match future.as_mut().poll(cx) {
+            Poll::Ready(_) => Poll::Ready(()),
+            // The last poll was spent, so nothing is left to wait for.
+            Poll::Pending if left == 0 => Poll::Ready(()),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await;
+}
+
+/// After a call is dropped part-way, the share answers correctly or says the connection is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn a_dropped_call_leaves_the_share_correct_or_lost() {
+    let bytes = pattern(3_000_000, 13);
+    let mut share = connect().await;
+    let dir = own_folder(&share, "a_dropped_call").await;
+    let known = at(&dir, "known");
+    let mut upload = share.upload(&known, PLAIN).await.expect("start");
+    upload.write(&bytes).await.expect("write");
+    upload.finish().await.expect("finish");
+
+    for polls in 1..=6 {
+        for call in 0..14 {
+            let new = at(&dir, &format!("new {polls} {call}"));
+            match call {
+                0 => cancel_after(polls, share.stat(&known)).await,
+                1 => cancel_after(polls, entries(&share, &dir)).await,
+                2 => cancel_after(polls, share.read_at(&known, 5, 2_000_000)).await,
+                3 => cancel_after(polls, share.free_space()).await,
+                4 => cancel_after(polls, share.create_dir(&new)).await,
+                5 => cancel_after(polls, share.write_small(&new, b"small")).await,
+                6 => cancel_after(polls, share.hard_link(&known, &new)).await,
+                7 => cancel_after(polls, share.server_copy(&known, &new)).await,
+                8 => cancel_after(polls, share.write_small_replacing(&new, b"small")).await,
+                9 => cancel_after(polls, share.rename_no_replace(&new, &known)).await,
+                10 => cancel_after(polls, share.rename_replace(&new, &at(&dir, "x"))).await,
+                11 => cancel_after(polls, share.remove_file(&new)).await,
+                12 => cancel_after(polls, share.open_read(&known)).await,
+                _ => {
+                    cancel_after(polls, async {
+                        let mut upload = share.upload(&new, READ_BACK).await?;
+                        upload.write(&bytes).await?;
+                        upload.finish().await
+                    })
+                    .await;
+                }
+            }
+            match share.read_at(&known, 1_000_000, 4096).await {
+                Ok(read) => {
+                    assert_eq!(read, &bytes[1_000_000..1_004_096], "call {call}");
+                    let entry = share.stat(&known).await.expect("stat");
+                    assert_eq!(entry.size, bytes.len() as u64, "call {call}");
+                }
+                Err(ShareError::ConnectionLost) => {
+                    println!("call {call}, dropped after {polls} polls, ended the share");
+                    share = connect().await;
+                }
+                Err(error) => panic!("call {call}, dropped after {polls} polls: {error}"),
+            }
+        }
+    }
+    assert_eq!(read_all(&share, &known).await, bytes);
+    verify_bytes(&known, &bytes);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn the_connection_is_what_the_server_was_set_to() {
+    let share = connect().await;
+    let capabilities = share.capabilities();
+    assert_eq!(capabilities.dialect, Dialect::Smb3_1_1);
+    assert_eq!(capabilities.encrypted, encrypted());
+    assert!(capabilities.max_write >= 65_536);
+    assert!(capabilities.max_read >= 65_536);
+    let space = share.free_space().await.expect("space");
+    assert!(space.free_bytes > 0 && space.free_bytes <= space.total_bytes);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn encryption_is_had_or_refused() {
+    let asked = Share::connect(
+        Arc::new(Dial::default()),
+        target(SHARE),
+        credentials(),
+        options(true),
+    )
+    .await;
+    if encrypted() {
+        assert!(asked.expect("connect").capabilities().encrypted);
+        let unasked = Share::connect(
+            Arc::new(Dial::default()),
+            target(SHARE),
+            credentials(),
+            options(false),
+        )
+        .await;
+        assert!(unasked.expect("connect").capabilities().encrypted);
+    } else {
+        assert_eq!(asked.err(), Some(ShareError::EncryptionUnavailable));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn a_connection_that_cannot_be_made_says_why() {
+    let connect = |share: &str, credentials| {
+        Share::connect(
+            Arc::new(Dial::default()),
+            target(share),
+            credentials,
+            options(encrypted()),
+        )
+    };
+    assert_eq!(
+        connect(SHARE, Credentials::new(USER, "not the password", ""))
+            .await
+            .err(),
+        Some(ShareError::SignInRefused)
+    );
+    assert_eq!(
+        connect(SHARE, Credentials::new("nobody-here", password(), ""))
+            .await
+            .err(),
+        Some(ShareError::SignInRefused)
+    );
+    assert_eq!(
+        connect("no-such-share", credentials()).await.err(),
+        Some(ShareError::ShareNotFound)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn only_visible_disk_shares_are_listed() {
+    let address = address();
+    let mut shares = Share::list_shares(
+        Arc::new(Dial::default()),
+        &address.ip().to_string(),
+        address.port(),
+        credentials(),
+    )
+    .await
+    .expect("list the shares");
+    shares.sort();
+    assert_eq!(shares, ["locked", "media", "small"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn a_share_without_write_access_denies_it() {
+    let share = connect_to("locked").await;
+    assert_eq!(names(&share, &path("")).await, Vec::<String>::new());
+    assert_eq!(
+        share.create_dir(&path("dir")).await,
+        Err(ShareError::AccessDenied)
+    );
+    assert_eq!(
+        share.write_small(&path("file"), b"x").await,
+        Err(ShareError::AccessDenied)
+    );
+    assert_eq!(
+        share.upload(&path("file"), PLAIN).await.err(),
+        Some(ShareError::AccessDenied)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn a_full_share_is_no_room() {
+    let share = connect_to("small").await;
+    let dir = own_folder(&share, "a_full_share").await;
+    let mut upload = share.upload(&at(&dir, "file"), PLAIN).await.expect("start");
+    let chunk = pattern(1_000_000, 14);
+    let mut outcome = Ok(());
+    for _ in 0..20 {
+        outcome = upload.write(&chunk).await;
+        if outcome.is_err() {
+            break;
+        }
+    }
+    if outcome.is_ok() {
+        outcome = upload.checkpoint().await.map(drop);
+    }
+    assert_eq!(outcome, Err(ShareError::NoRoom));
+    upload.abort().await;
+    assert_eq!(names(&share, &dir).await, Vec::<String>::new());
+    share
+        .write_small(&at(&dir, "small"), b"there is room again")
+        .await
+        .expect("write");
+}
+
+/// `up.sh` puts the file there, since no call here sets the attribute. It can be used once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn a_read_only_file_stays_until_it_is_cleared() {
+    let share = connect().await;
+    let file = path("seed/read-only");
+    let found = share
+        .stat(&file)
+        .await
+        .expect("the file up.sh made: this test needs a server started afresh");
+    assert_eq!(found.kind, EntryKind::File);
+    scenarios::a_read_only_file_stays_until_it_is_cleared(&share, &file, b"bytes\n").await;
+}
