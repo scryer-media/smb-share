@@ -6,12 +6,16 @@
 //! [`ShareError::ConnectionLost`], and the caller connects a new [`Share`] and
 //! resumes from a [`Checkpoint`].
 //!
+//! [`discovery`] finds servers on the local network, over sockets that the
+//! caller opens.
+//!
 //! No call has a timeout. Callers race calls against their own timers;
 //! each method says what dropping its future does.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod dial;
+pub mod discovery;
 mod engine;
 mod error;
 mod path;
@@ -79,6 +83,48 @@ mod tests {
             let text = std::fs::read_to_string(&file).unwrap();
             for (number, line) in text.lines().enumerate() {
                 for name in BANNED {
+                    assert!(
+                        !code(line).contains(name),
+                        "{}:{} names {name}",
+                        file.display(),
+                        number + 1
+                    );
+                }
+            }
+        }
+    }
+
+    /// What discovery could reach the network, a clock or a random source
+    /// with. The caller does all of that.
+    const BANNED_IN_DISCOVERY: [&str; 14] = [
+        concat!(".bi", "nd("),
+        concat!("::bi", "nd("),
+        concat!("Tcp", "Listener"),
+        concat!("sock", "et2"),
+        concat!("std::", "os"),
+        concat!("std::", "env"),
+        concat!("std::", "fs"),
+        concat!("std::", "time"),
+        concat!("tokio::", "net"),
+        concat!("tokio::", "time"),
+        concat!("to_socket", "_addrs"),
+        concat!("getaddr", "info"),
+        concat!("rand", "::"),
+        concat!("get", "random"),
+    ];
+
+    #[test]
+    fn discovery_has_no_network_clock_or_random_source_of_its_own() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("discovery");
+        let mut files = Vec::new();
+        sources(&dir, &mut files);
+        assert!(files.len() >= 8, "only {} files found", files.len());
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for (number, line) in text.lines().enumerate() {
+                for name in BANNED.iter().chain(&BANNED_IN_DISCOVERY) {
                     assert!(
                         !code(line).contains(name),
                         "{}:{} names {name}",
