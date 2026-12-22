@@ -14,8 +14,8 @@ test-support = []
 [dependencies]
 async-trait = "0.1"
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
-# An unreleased smb2 that has the `aws-lc-rs` feature. A published version replaces the path once one exists.
-smb2 = { path = "../smb2/crates/smb2", version = "=0.44.0", default-features = false, features = ["tokio", "aws-lc-rs"] }
+# A fork of smb2 that has the `aws-lc-rs` feature, pinned by commit. A published smb2 release replaces it once one has the feature.
+smb2 = { git = "https://github.com/scryer-media/smb2.git", rev = "bd12a6ec4eb3d50b820e3cfd93936dfd002216d8", version = "=0.44.0", default-features = false, features = ["tokio", "aws-lc-rs"] }
 thiserror = "2"
 tokio = { version = "1", features = ["sync", "io-util", "rt", "time"] }
 
