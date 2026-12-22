@@ -4,17 +4,20 @@
 mod convert;
 mod framing;
 mod ops;
+#[cfg(test)]
+mod scripted;
 mod streams;
+mod work;
 
 use std::sync::Arc;
 
 use smb2::client::connection::Connection;
 use smb2::{Session, Tree};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 
 use self::framing::FrameFault;
 use crate::dial::ShareDial;
-use crate::engine::{Capabilities, Dialect};
+use crate::engine::{Capabilities, Dialect, SparseFiles};
 use crate::error::ShareError;
 use crate::share::ConnectOptions;
 use crate::target::{Credentials, ShareTarget};
@@ -22,6 +25,8 @@ use crate::target::{Credentials, ShareTarget};
 /// Room left in a frame for everything around the file bytes: headers,
 /// encryption and padding.
 const FRAME_OVERHEAD: u32 = 4096;
+/// FILE_SUPPORTS_SPARSE_FILES
+const SPARSE_FILES: u32 = 0x0000_0040;
 
 /// One connection with one share open on it.
 #[derive(Clone)]
@@ -36,6 +41,8 @@ pub(crate) struct WireEngine {
     /// The share's volume, asked for once. `None` when the server will not
     /// say.
     volume: Arc<OnceCell<Option<u64>>>,
+    /// What the work files on this connection may have in flight together.
+    window: Arc<Semaphore>,
 }
 
 /// A connection that is signed in, with no share open yet.
@@ -93,6 +100,7 @@ pub(crate) async fn connect(
         Ok(tree) => tree,
         Err(error) => return Err(cause(&conn, &fault, error)),
     };
+    let sparse_files = sparse_files(&mut conn, &tree, &fault).await?;
     let params = conn.params().ok_or(ShareError::Malformed)?;
     let largest = cap.saturating_sub(FRAME_OVERHEAD);
     let capabilities = Capabilities {
@@ -100,6 +108,7 @@ pub(crate) async fn connect(
         encrypted: conn.should_encrypt(),
         max_write: params.max_write_size.min(largest),
         max_read: params.max_read_size.min(largest),
+        sparse_files,
     };
     Ok(WireEngine {
         conn,
@@ -108,7 +117,29 @@ pub(crate) async fn connect(
         fault,
         capabilities,
         volume: Arc::new(OnceCell::new()),
+        window: Arc::new(Semaphore::new(work::WINDOW)),
     })
+}
+
+/// A server that will not say is no reason to refuse the share. A connection
+/// that did not survive the question is.
+async fn sparse_files(
+    conn: &mut Connection,
+    tree: &Tree,
+    fault: &FrameFault,
+) -> Result<SparseFiles, ShareError> {
+    let error = match tree.fs_attributes(conn).await {
+        Ok(found) if found.flags & SPARSE_FILES != 0 => return Ok(SparseFiles::Supported),
+        Ok(_) => return Ok(SparseFiles::Unsupported),
+        Err(error) => cause(conn, fault, error),
+    };
+    match error {
+        ShareError::ConnectionLost | ShareError::ServerUnresponsive | ShareError::Tampered => {
+            Err(error)
+        }
+        error if conn.is_disconnected() => Err(error),
+        _ => Ok(SparseFiles::Unknown),
+    }
 }
 
 pub(crate) async fn list_shares(

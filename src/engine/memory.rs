@@ -8,12 +8,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 
 use super::{
-    Capabilities, Dialect, Engine, EngineRead, EngineWrite, Entry, EntryKind, FileIdentity,
-    ListCursor, ListSource, Space,
+    Capabilities, Dialect, Engine, EngineRead, EngineWork, EngineWrite, Entry, EntryKind,
+    FileIdentity, ListCursor, ListSource, Space, SparseFiles,
 };
 use crate::error::{ResumeRefusal, ShareError};
 use crate::path::{NameRefused, ShareName, SharePath};
 use crate::share::Share;
+use crate::work::WorkOpen;
 
 const VOLUME: u64 = 0x5348_4152;
 const ROOT: u64 = 1;
@@ -29,7 +30,8 @@ const CLOCK_START: Duration = Duration::from_secs(1_600_000_000);
 /// and the case it was given is kept.
 ///
 /// A file being written is open to nobody else, as on a real share: reading, renaming, linking,
-/// copying, removing or resuming it answers `InUse` until the writer is finished or dropped.
+/// copying, removing or resuming it answers `InUse` until the writer is finished or dropped. A
+/// work file can also be read and copied while it is open.
 ///
 /// Every knob acts at an exact point, never after a time.
 pub struct MemoryShare {
@@ -58,6 +60,8 @@ impl MemoryShare {
                 links: true,
                 copies: true,
                 fail_next_write: None,
+                short_next_write: None,
+                fail_next_flush: None,
                 drop_plan: None,
                 flip_at: None,
             })),
@@ -80,6 +84,18 @@ impl MemoryShare {
     /// The next write of file data stores nothing and answers `error`.
     pub fn fail_next_write(&self, error: ShareError) {
         lock(&self.state).fail_next_write = Some(error);
+    }
+
+    /// The next write through a [`WorkHandle`](crate::WorkHandle) stores at most its first `wrote`
+    /// bytes and answers `ShortWrite`.
+    pub fn short_next_write(&self, wrote: u32) {
+        lock(&self.state).short_next_write = Some(wrote);
+    }
+
+    /// The next flush through a [`WorkHandle`](crate::WorkHandle) makes nothing durable and
+    /// answers `error`.
+    pub fn fail_next_flush(&self, error: ShareError) {
+        lock(&self.state).fail_next_flush = Some(error);
     }
 
     /// Drops the connection whose write brings the bytes stored from now on to `bytes`. With 0 the
@@ -209,8 +225,36 @@ struct FileBody {
     bytes: Vec<u8>,
     /// How much from the start was flushed.
     durable: u64,
-    /// The connection writing it, until its handle is closed.
-    writer: Option<u64>,
+    /// Who is writing it, until the handle is closed.
+    writer: Option<Writer>,
+}
+
+enum Writer {
+    /// Bytes in order, so `durable` says what was flushed.
+    Upload { connection: u64 },
+    /// Bytes at any position. `flushed` is the whole file at the last flush, or when it was
+    /// opened.
+    Work { connection: u64, flushed: Vec<u8> },
+}
+
+impl Writer {
+    fn connection(&self) -> u64 {
+        match self {
+            Self::Upload { connection }
+            | Self::Work {
+                connection,
+                flushed: _,
+            } => *connection,
+        }
+    }
+}
+
+impl FileBody {
+    fn is_written_by(&self, connection: u64) -> bool {
+        self.writer
+            .as_ref()
+            .is_some_and(|writer| writer.connection() == connection)
+    }
 }
 
 enum Body {
@@ -246,6 +290,8 @@ struct State {
     links: bool,
     copies: bool,
     fail_next_write: Option<ShareError>,
+    short_next_write: Option<u32>,
+    fail_next_flush: Option<ShareError>,
     drop_plan: Option<DropPlan>,
     flip_at: Option<u64>,
 }
@@ -277,6 +323,15 @@ impl State {
         match file.writer {
             Some(_) => Err(ShareError::InUse),
             None => Ok(file),
+        }
+    }
+
+    /// The file, when others may read it.
+    fn readable_file(&self, id: u64) -> Result<&FileBody, ShareError> {
+        let file = self.file(id)?;
+        match file.writer {
+            Some(Writer::Upload { .. }) => Err(ShareError::InUse),
+            Some(Writer::Work { .. }) | None => Ok(file),
         }
     }
 
@@ -485,12 +540,16 @@ impl State {
         self.live.remove(&connection);
         for node in self.nodes.values_mut() {
             if let Body::File(file) = &mut node.body
-                && file.writer == Some(connection)
+                && file.is_written_by(connection)
             {
-                file.writer = None;
-                let before = len_of(&file.bytes);
-                file.bytes.truncate(index(file.durable));
-                self.free += before - len_of(&file.bytes);
+                self.free += len_of(&file.bytes);
+                match file.writer.take() {
+                    Some(Writer::Work { flushed, .. }) => file.bytes = flushed,
+                    Some(Writer::Upload { .. }) | None => {
+                        file.bytes.truncate(index(file.durable));
+                    }
+                }
+                self.free = self.free.saturating_sub(len_of(&file.bytes));
                 let tail = tail.min(self.free);
                 file.bytes.resize(file.bytes.len() + index(tail), LOST);
                 self.free -= tail;
@@ -516,7 +575,11 @@ impl State {
             Some(plan) => chunk.get(..index(plan.bytes)).unwrap_or(chunk),
             None => chunk,
         };
-        let end = offset + len_of(stored);
+        let end = if stored.is_empty() {
+            0
+        } else {
+            offset + len_of(stored)
+        };
         let growth = end.saturating_sub(len_of(&self.file(id)?.bytes));
         if growth > self.free {
             return Err(ShareError::NoRoom);
@@ -546,6 +609,20 @@ impl State {
         } else {
             Err(ShareError::ConnectionLost)
         }
+    }
+
+    fn set_len(&mut self, id: u64, len: u64) -> Result<(), ShareError> {
+        let before = len_of(&self.file(id)?.bytes);
+        if len.saturating_sub(before) > self.free {
+            return Err(ShareError::NoRoom);
+        }
+        let modified = self.now();
+        self.node_mut(id)?.modified = modified;
+        let file = self.file_mut(id)?;
+        file.bytes.resize(index(len), 0);
+        file.durable = file.durable.min(len);
+        self.free = self.free + before - len;
+        Ok(())
     }
 
     fn read(&mut self, id: u64, offset: u64, len: u32) -> Result<Vec<u8>, ShareError> {
@@ -623,6 +700,7 @@ impl Engine for MemoryEngine {
             encrypted: false,
             max_write: MAX_TRANSFER,
             max_read: MAX_TRANSFER,
+            sparse_files: SparseFiles::Unsupported,
         }
     }
 
@@ -721,7 +799,7 @@ impl Engine for MemoryEngine {
         let id = state.find(from)?;
         state.file(id)?;
         let slot = state.vacant(to)?;
-        let bytes = state.idle_file(id)?.bytes.clone();
+        let bytes = state.readable_file(id)?.bytes.clone();
         if !state.copies {
             return Err(ShareError::CopyUnsupported);
         }
@@ -758,7 +836,7 @@ impl Engine for MemoryEngine {
     async fn open_read(&self, path: &SharePath) -> Result<Box<dyn EngineRead>, ShareError> {
         let mut state = self.0.state()?;
         let id = state.find(path)?;
-        let size = len_of(&state.idle_file(id)?.bytes);
+        let size = len_of(&state.readable_file(id)?.bytes);
         Ok(Box::new(MemoryRead {
             file: self.0.hold(&mut state, id)?,
             size,
@@ -773,7 +851,9 @@ impl Engine for MemoryEngine {
             Body::File(FileBody {
                 bytes: Vec::new(),
                 durable: 0,
-                writer: Some(self.0.connection),
+                writer: Some(Writer::Upload {
+                    connection: self.0.connection,
+                }),
             }),
         )?;
         Ok(Box::new(MemoryWrite {
@@ -811,12 +891,53 @@ impl Engine for MemoryEngine {
             }));
         }
         file.durable = at;
-        file.writer = Some(self.0.connection);
+        file.writer = Some(Writer::Upload {
+            connection: self.0.connection,
+        });
         Ok(Box::new(MemoryWrite {
             file: self.0.hold(&mut state, id)?,
             position: at,
             resumed: true,
             failed: None,
+        }))
+    }
+
+    async fn open_work(
+        &self,
+        path: &SharePath,
+        mode: WorkOpen,
+    ) -> Result<Box<dyn EngineWork>, ShareError> {
+        let mut state = self.0.state()?;
+        let slot = state.slot(
+            path,
+            match mode {
+                WorkOpen::CreateNew => ShareError::AlreadyExists,
+                WorkOpen::Existing | WorkOpen::CreateOrOpen => ShareError::IsADirectory,
+            },
+        )?;
+        let id = match (state.at(&slot)?, mode) {
+            (Some(_), WorkOpen::CreateNew) => return Err(ShareError::AlreadyExists),
+            (None, WorkOpen::Existing) => return Err(ShareError::NotFound),
+            (Some(id), WorkOpen::Existing | WorkOpen::CreateOrOpen) => id,
+            (None, WorkOpen::CreateNew | WorkOpen::CreateOrOpen) => state.create(
+                slot,
+                Body::File(FileBody {
+                    bytes: Vec::new(),
+                    durable: 0,
+                    writer: None,
+                }),
+            )?,
+        };
+        let flushed = state.idle_file(id)?.bytes.clone();
+        if state.node(id)?.read_only {
+            return Err(ShareError::AccessDenied);
+        }
+        state.file_mut(id)?.writer = Some(Writer::Work {
+            connection: self.0.connection,
+            flushed,
+        });
+        Ok(Box::new(MemoryWork {
+            file: self.0.hold(&mut state, id)?,
         }))
     }
 
@@ -907,7 +1028,7 @@ impl Drop for MemoryWrite {
     fn drop(&mut self) {
         let mut state = lock(&self.file.link.state);
         if let Ok(file) = state.file_mut(self.file.node)
-            && file.writer == Some(self.file.link.connection)
+            && file.is_written_by(self.file.link.connection)
         {
             file.writer = None;
         }
@@ -956,4 +1077,73 @@ impl EngineWrite for MemoryWrite {
     }
 
     async fn abort(self: Box<Self>) {}
+}
+
+struct MemoryWork {
+    file: Handle,
+}
+
+impl Drop for MemoryWork {
+    /// Opens the file to other writers again. Its unflushed bytes stay.
+    fn drop(&mut self) {
+        let mut state = lock(&self.file.link.state);
+        if let Ok(file) = state.file_mut(self.file.node)
+            && file.is_written_by(self.file.link.connection)
+        {
+            file.writer = None;
+        }
+    }
+}
+
+#[async_trait]
+impl EngineWork for MemoryWork {
+    async fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), ShareError> {
+        let mut state = self.file.link.state()?;
+        let (connection, node) = (self.file.link.connection, self.file.node);
+        let Some(wrote) = state.short_next_write.take() else {
+            return state.write(connection, node, offset, bytes);
+        };
+        let kept = bytes.get(..index(u64::from(wrote))).unwrap_or(bytes);
+        state.write(connection, node, offset, kept)?;
+        let count = |bytes: &[u8]| u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        Err(ShareError::ShortWrite {
+            sent: count(bytes),
+            wrote: count(kept),
+        })
+    }
+
+    async fn read_at(&self, offset: u64, into: &mut [u8]) -> Result<usize, ShareError> {
+        let mut state = self.file.link.state()?;
+        let len = u32::try_from(into.len()).unwrap_or(u32::MAX);
+        let read = state.read(self.file.node, offset, len)?;
+        for (to, from) in into.iter_mut().zip(&read) {
+            *to = *from;
+        }
+        Ok(read.len())
+    }
+
+    async fn set_len(&self, len: u64) -> Result<(), ShareError> {
+        self.file.link.state()?.set_len(self.file.node, len)
+    }
+
+    async fn len(&self) -> Result<u64, ShareError> {
+        Ok(len_of(&self.file.link.state()?.file(self.file.node)?.bytes))
+    }
+
+    async fn flush(&self) -> Result<(), ShareError> {
+        let mut state = self.file.link.state()?;
+        if let Some(error) = state.fail_next_flush.take() {
+            return Err(error);
+        }
+        let file = state.file_mut(self.file.node)?;
+        file.durable = len_of(&file.bytes);
+        if let Some(Writer::Work { flushed, .. }) = &mut file.writer {
+            flushed.clone_from(&file.bytes);
+        }
+        Ok(())
+    }
+
+    async fn close(self: Box<Self>) -> Result<(), ShareError> {
+        self.file.link.state().map(|_| ())
+    }
 }

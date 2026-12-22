@@ -20,15 +20,17 @@ use smb2::{
 };
 
 use super::streams::{self, WireListing, WireRead, WireWrite};
-use super::{WireEngine, cause, convert};
+use super::{WireEngine, cause, convert, work};
 use crate::engine::{
-    Capabilities, Engine, EngineRead, EngineWrite, Entry, FileIdentity, ListCursor, Space,
+    Capabilities, Engine, EngineRead, EngineWork, EngineWrite, Entry, FileIdentity, ListCursor,
+    Space,
 };
 use crate::error::{ResumeRefusal, ShareError};
 use crate::path::{NameRefused, SharePath};
+use crate::work::WorkOpen;
 
 /// The target must not be a folder.
-const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+pub(super) const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 /// Open a link itself, not what it leads to.
 const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
@@ -58,7 +60,7 @@ impl WireEngine {
     /// Runs a call to its end even when the caller stops waiting. A call is
     /// several requests, and the last ones close what the first one opened. An
     /// opened file that nobody takes is dropped, which closes it.
-    async fn run<T, F, C>(&self, call: C) -> Result<T, ShareError>
+    pub(super) async fn run<T, F, C>(&self, call: C) -> Result<T, ShareError>
     where
         T: Send + 'static,
         F: Future<Output = Result<T, ShareError>> + Send + 'static,
@@ -469,6 +471,26 @@ impl Engine for WireEngine {
                 file,
                 base: at,
             }) as Box<dyn EngineWrite>)
+        })
+        .await
+    }
+
+    async fn open_work(
+        &self,
+        path: &SharePath,
+        mode: WorkOpen,
+    ) -> Result<Box<dyn EngineWork>, ShareError> {
+        named(
+            path,
+            match mode {
+                WorkOpen::CreateNew => ShareError::AlreadyExists,
+                WorkOpen::Existing | WorkOpen::CreateOrOpen => ShareError::IsADirectory,
+            },
+        )?;
+        let name = self.wire_path(path);
+        self.run(move |on| async move {
+            let file = work::open(on, name, mode).await?;
+            Ok(Box::new(file) as Box<dyn EngineWork>)
         })
         .await
     }

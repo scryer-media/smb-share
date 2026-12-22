@@ -12,6 +12,7 @@ use crate::path::SharePath;
 use crate::place::{self, Placement, Prefer};
 use crate::target::{Credentials, ShareTarget};
 use crate::upload::{Checkpoint, Upload, UploadOptions, Verify};
+use crate::work::{WorkHandle, WorkOpen};
 
 /// How to connect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +246,21 @@ impl Share {
             size: file.size(),
             file: Mutex::new(file),
         })
+    }
+
+    /// Opens a file for reading and writing at any position. What it holds is
+    /// never cut here. `InUse` when something else has it open for writing.
+    ///
+    /// While it is open, others may read the file but not write, rename or
+    /// remove it.
+    ///
+    /// cancel: safe. A file it created stays, empty.
+    pub async fn open_work(
+        &self,
+        path: &SharePath,
+        mode: WorkOpen,
+    ) -> Result<WorkHandle, ShareError> {
+        Ok(WorkHandle::new(self.engine.open_work(path, mode).await?))
     }
 
     /// The whole file, or `TooLarge` when it is over `cap` bytes.

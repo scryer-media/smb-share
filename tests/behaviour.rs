@@ -6,11 +6,11 @@ mod scenarios;
 
 use scenarios::{
     PLAIN, READ_BACK, at, every_call_says_the_connection_is_lost, name, names, path, pattern,
-    read_all, resume_and_finish, upload_to_checkpoint,
+    read_all, read_work, resume_and_finish, upload_to_checkpoint, work,
 };
 use smb_share::{
     Checkpoint, Command, MemoryShare, Placement, Prefer, Share, ShareError, SharePath,
-    VerifyFailure,
+    VerifyFailure, WorkOpen,
 };
 
 const ROOM: u64 = 64 * 1024 * 1024;
@@ -62,12 +62,86 @@ scenarios! {
     reads_return_the_range_asked_for(500_000);
     removal_checks_what_it_removes;
     paths_that_make_no_sense_are_refused;
+    a_work_file_is_written_in_any_order(300_000);
+    a_work_file_grows_and_shrinks;
+    a_work_file_is_opened_the_way_it_was_asked;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overlapping_calls_do_not_mix() {
     let (_memory, share, dir) = fresh().await;
     scenarios::overlapping_calls_do_not_mix(&share, &dir).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writers_and_readers_of_one_work_file_do_not_mix() {
+    let (_memory, share, dir) = fresh().await;
+    scenarios::writers_and_readers_of_one_work_file_do_not_mix(&share, &dir, 100_000).await;
+}
+
+#[tokio::test]
+async fn a_lost_connection_takes_what_a_work_file_did_not_flush() {
+    let (memory, share, dir) = fresh().await;
+    let name = at(&dir, "work");
+    let free = async || memory.share().free_space().await.expect("space").free_bytes;
+    let before = free().await;
+    let file = work(&share, &name, WorkOpen::CreateNew).await;
+    file.write_at(10, b"flushed").await.expect("write");
+    file.flush().await.expect("flush");
+    file.write_at(0, b"0123456789").await.expect("write");
+    file.set_len(12).await.expect("shrink");
+    memory.drop_after(3, 0);
+    let error = file.write_at(12, b"lost").await.expect_err("lost");
+    assert_eq!(error, ShareError::ConnectionLost);
+    assert!(error.is_retryable());
+
+    let lost = ShareError::ConnectionLost;
+    assert_eq!(file.write_at(0, b"x").await, Err(lost.clone()));
+    assert_eq!(file.read_at(0, &mut [0]).await, Err(lost.clone()));
+    assert_eq!(file.set_len(0).await, Err(lost.clone()));
+    assert_eq!(file.len().await, Err(lost.clone()));
+    assert_eq!(file.flush().await, Err(lost.clone()));
+    assert_eq!(file.close().await, Err(lost));
+
+    assert_eq!(
+        memory.file_bytes(&name).as_deref(),
+        Some(&b"\0\0\0\0\0\0\0\0\0\0flushed"[..])
+    );
+    assert_eq!(free().await, before - 17);
+    let again = work(&memory.share(), &name, WorkOpen::Existing).await;
+    again.write_at(0, b"again").await.expect("write");
+}
+
+#[tokio::test]
+async fn a_work_file_passes_on_what_the_server_said() {
+    let (memory, share, dir) = fresh().await;
+    let name = at(&dir, "work");
+    let file = work(&share, &name, WorkOpen::CreateNew).await;
+    memory.short_next_write(4);
+    assert_eq!(
+        file.write_at(0, b"abcdef").await,
+        Err(ShareError::ShortWrite { sent: 6, wrote: 4 })
+    );
+    file.write_at(0, b"abcdef").await.expect("the next one");
+
+    memory.fail_next_flush(ShareError::FlushUnsupported);
+    assert_eq!(file.flush().await, Err(ShareError::FlushUnsupported));
+    assert_eq!(memory.durable_bytes(&name), Some(0));
+    file.flush().await.expect("the next one");
+    assert_eq!(memory.durable_bytes(&name), Some(6));
+
+    memory.fail_next_write(ShareError::QuotaExceeded);
+    assert_eq!(file.write_at(6, b"x").await, Err(ShareError::QuotaExceeded));
+    assert_eq!(file.set_len(ROOM + 1).await, Err(ShareError::NoRoom));
+    assert_eq!(file.write_at(ROOM, b"x").await, Err(ShareError::NoRoom));
+    assert_eq!(read_work(&file, 0, 10).await, b"abcdef");
+    file.close().await.expect("close");
+
+    assert!(memory.set_read_only(&name));
+    assert_eq!(
+        share.open_work(&name, WorkOpen::Existing).await.err(),
+        Some(ShareError::AccessDenied)
+    );
 }
 
 #[tokio::test]

@@ -270,6 +270,10 @@ scenarios! {
     removal_checks_what_it_removes;
     paths_that_make_no_sense_are_refused;
     overlapping_calls_do_not_mix;
+    a_work_file_is_written_in_any_order(30_000_000);
+    a_work_file_grows_and_shrinks;
+    a_work_file_is_opened_the_way_it_was_asked;
+    writers_and_readers_of_one_work_file_do_not_mix(3_000_000);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -56,6 +56,13 @@ pub enum ShareError {
     DifferentShare,
     #[error("the file is {size} bytes, over the limit of {cap}")]
     TooLarge { size: u64, cap: u64 },
+    /// The server took fewer bytes than one write request carried. Which of
+    /// the caller's bytes are in the file is not known.
+    #[error("the server wrote {wrote} of the {sent} bytes it was sent")]
+    ShortWrite { sent: u32, wrote: u32 },
+    /// The server has no way to say that a file's bytes are on its disk.
+    #[error("the server does not support flushing a file")]
+    FlushUnsupported,
     #[error("the uploaded file failed its check: {0}")]
     VerifyFailed(VerifyFailure),
     #[error("the upload cannot be resumed: {0}")]
@@ -109,6 +116,8 @@ impl ShareError {
             | Self::CopyUnsupported
             | Self::DifferentShare
             | Self::TooLarge { .. }
+            | Self::ShortWrite { .. }
+            | Self::FlushUnsupported
             | Self::VerifyFailed(_)
             | Self::ResumeRefused(_)
             | Self::CheckpointUnreadable
@@ -205,6 +214,8 @@ mod tests {
             ShareError::CopyUnsupported,
             ShareError::DifferentShare,
             ShareError::TooLarge { size: 2, cap: 1 },
+            ShareError::ShortWrite { sent: 2, wrote: 1 },
+            ShareError::FlushUnsupported,
             ShareError::VerifyFailed(VerifyFailure::ContentDiffers),
             ShareError::ResumeRefused(ResumeRefusal::Missing),
             ShareError::CheckpointUnreadable,

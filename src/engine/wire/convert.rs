@@ -131,6 +131,16 @@ pub(super) fn link_status(status: NtStatus) -> ShareError {
     }
 }
 
+/// What a refused flush means. The request is one a server may not have.
+pub(super) fn flush_status(status: NtStatus) -> ShareError {
+    match status {
+        NtStatus::NOT_SUPPORTED | NtStatus::INVALID_DEVICE_REQUEST | NtStatus::NOT_IMPLEMENTED => {
+            ShareError::FlushUnsupported
+        }
+        other => self::status(WireCommand::Flush, other),
+    }
+}
+
 /// What a failed server copy means. The request is the one this server may not
 /// have at all.
 pub(super) fn copy_error(error: Error) -> ShareError {

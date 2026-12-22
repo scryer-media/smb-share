@@ -4,11 +4,12 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use smb_share::{
     Checkpoint, Entry, EntryKind, NamePolicy, NameRefused, Placement, Prefer, ResumeRefusal, Share,
-    ShareError, ShareName, SharePath, UploadOptions, Verify,
+    ShareError, ShareName, SharePath, UploadOptions, Verify, WorkHandle, WorkOpen,
 };
 use tokio::task::JoinSet;
 
@@ -882,6 +883,177 @@ pub async fn overlapping_calls_do_not_mix(share: &Share, dir: &SharePath) {
 }
 
 /// Every call on a share whose connection is gone.
+pub async fn work(share: &Share, file: &SharePath, mode: WorkOpen) -> WorkHandle {
+    share.open_work(file, mode).await.expect("open for work")
+}
+
+/// The first `len` bytes from `offset`, or as many as the file has.
+pub async fn read_work(file: &WorkHandle, offset: u64, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0xAA; len];
+    let read = file.read_at(offset, &mut bytes).await.expect("read");
+    bytes.truncate(read);
+    bytes
+}
+
+pub async fn a_work_file_is_written_in_any_order(share: &Share, dir: &SharePath, len: usize) {
+    let (name, moved) = (at(dir, "work"), at(dir, "moved"));
+    let bytes = pattern(len, 7);
+    let file = work(share, &name, WorkOpen::CreateNew).await;
+    let piece = len / 7 + 1;
+    let pieces: Vec<_> = bytes.chunks(piece).enumerate().collect();
+    // Odd ones from the back, then even ones from the front.
+    let odd = pieces.iter().rev().filter(|(number, _)| number % 2 == 1);
+    let even = pieces.iter().filter(|(number, _)| number % 2 == 0);
+    for (number, data) in odd.chain(even) {
+        file.write_at((number * piece) as u64, data)
+            .await
+            .expect("write");
+    }
+    assert_eq!(file.len().await, Ok(len as u64));
+    assert!(read_work(&file, 0, len + 10).await == bytes, "read back");
+    // Another handle reads it while it is open.
+    assert!(read_all(share, &name).await == bytes, "read by another");
+
+    // In place, across a boundary between pieces.
+    file.write_at(piece as u64 - 3, b"rewritten")
+        .await
+        .expect("write");
+    let mut expected = bytes;
+    expected[piece - 3..piece + 6].copy_from_slice(b"rewritten");
+    assert_eq!(
+        read_work(&file, piece as u64 - 4, 11).await,
+        expected[piece - 4..piece + 7]
+    );
+    file.flush().await.expect("flush");
+    file.close().await.expect("close");
+    share.rename_no_replace(&name, &moved).await.expect("move");
+    assert!(read_all(share, &moved).await == expected, "after the move");
+}
+
+pub async fn a_work_file_grows_and_shrinks(share: &Share, dir: &SharePath) {
+    let file = work(share, &at(dir, "work"), WorkOpen::CreateNew).await;
+    assert_eq!(file.len().await, Ok(0));
+    assert_eq!(read_work(&file, 0, 10).await, b"");
+
+    file.write_at(100_000, b"end").await.expect("past the end");
+    assert_eq!(file.len().await, Ok(100_003));
+    assert_eq!(read_work(&file, 99_998, 10).await, b"\0\0end");
+    assert!(read_work(&file, 0, 100_000).await == vec![0; 100_000]);
+    assert_eq!(read_work(&file, 100_003, 10).await, b"");
+    assert_eq!(read_work(&file, 500_000, 10).await, b"");
+
+    file.set_len(100_001).await.expect("shrink");
+    assert_eq!(file.len().await, Ok(100_001));
+    assert_eq!(read_work(&file, 100_000, 10).await, b"e");
+    // What was cut does not come back.
+    file.set_len(100_004).await.expect("grow");
+    assert_eq!(file.len().await, Ok(100_004));
+    assert_eq!(read_work(&file, 100_000, 10).await, b"e\0\0\0");
+    file.set_len(0).await.expect("empty");
+    assert_eq!(file.len().await, Ok(0));
+
+    file.write_at(5, b"").await.expect("nothing to write");
+    assert_eq!(file.len().await, Ok(0));
+    let last = i64::MAX.unsigned_abs();
+    let too_large = |size| Err(ShareError::TooLarge { size, cap: last });
+    assert_eq!(file.write_at(last, b"x").await, too_large(last + 1));
+    assert_eq!(file.write_at(u64::MAX, b"x").await, too_large(u64::MAX));
+    assert_eq!(file.set_len(last + 1).await, too_large(last + 1));
+    assert_eq!(read_work(&file, u64::MAX, 10).await, b"");
+    file.close().await.expect("close");
+}
+
+pub async fn a_work_file_is_opened_the_way_it_was_asked(share: &Share, dir: &SharePath) {
+    let name = at(dir, "work");
+    let open = async |file: &SharePath, mode| share.open_work(file, mode).await.err();
+    let all = [
+        WorkOpen::CreateNew,
+        WorkOpen::Existing,
+        WorkOpen::CreateOrOpen,
+    ];
+    assert_eq!(
+        open(&name, WorkOpen::Existing).await,
+        Some(ShareError::NotFound)
+    );
+    assert_eq!(names(share, dir).await, Vec::<String>::new());
+    for mode in all {
+        assert_eq!(
+            open(&at(dir, "none/work"), mode).await,
+            Some(ShareError::NotFound)
+        );
+    }
+
+    let file = work(share, &name, WorkOpen::CreateOrOpen).await;
+    file.write_at(0, b"bytes").await.expect("write");
+    // One at a time, and nobody moves or removes it meanwhile.
+    for mode in [WorkOpen::Existing, WorkOpen::CreateOrOpen] {
+        assert_eq!(open(&name, mode).await, Some(ShareError::InUse));
+    }
+    assert_eq!(
+        share.rename_no_replace(&name, &at(dir, "moved")).await,
+        Err(ShareError::InUse)
+    );
+    assert_eq!(share.remove_file(&name).await, Err(ShareError::InUse));
+    file.close().await.expect("close");
+
+    // Nothing that is there is ever cut.
+    assert_eq!(
+        open(&name, WorkOpen::CreateNew).await,
+        Some(ShareError::AlreadyExists)
+    );
+    for mode in [WorkOpen::Existing, WorkOpen::CreateOrOpen] {
+        let file = work(share, &name, mode).await;
+        assert_eq!(read_work(&file, 0, 10).await, b"bytes");
+        // Dropped, not closed: the next open finds it free.
+        drop(file);
+    }
+    share.remove_file(&name).await.expect("remove");
+
+    for folder in [&path(""), dir] {
+        assert_eq!(
+            open(folder, WorkOpen::CreateNew).await,
+            Some(ShareError::AlreadyExists)
+        );
+        for mode in [WorkOpen::Existing, WorkOpen::CreateOrOpen] {
+            assert_eq!(open(folder, mode).await, Some(ShareError::IsADirectory));
+        }
+    }
+}
+
+pub async fn writers_and_readers_of_one_work_file_do_not_mix(
+    share: &Share,
+    dir: &SharePath,
+    piece: usize,
+) {
+    const WRITERS: usize = 12;
+    let name = at(dir, "work");
+    let file = Arc::new(work(share, &name, WorkOpen::CreateNew).await);
+    let mut tasks = JoinSet::new();
+    for number in 0..WRITERS {
+        let file = Arc::clone(&file);
+        tasks.spawn(async move {
+            let bytes = pattern(piece, number as u64);
+            let offset = ((WRITERS - 1 - number) * piece) as u64;
+            file.write_at(offset, &bytes).await.expect("write");
+            assert!(
+                read_work(&file, offset, piece).await == bytes,
+                "writer {number} read something else"
+            );
+        });
+    }
+    while let Some(done) = tasks.join_next().await {
+        done.expect("a writer");
+    }
+    file.flush().await.expect("flush");
+    let expected: Vec<u8> = (0..WRITERS)
+        .rev()
+        .flat_map(|number| pattern(piece, number as u64))
+        .collect();
+    assert!(read_work(&file, 0, expected.len()).await == expected);
+    drop(file);
+    assert!(read_all(share, &name).await == expected);
+}
+
 pub async fn every_call_says_the_connection_is_lost(share: &Share, dir: &SharePath) {
     let (a, b) = (at(dir, "a"), at(dir, "b"));
     let lost = ShareError::ConnectionLost;
@@ -910,6 +1082,13 @@ pub async fn every_call_says_the_connection_is_lost(share: &Share, dir: &SharePa
     assert_eq!(share.read_at(&a, 0, 1).await.err(), Some(lost.clone()));
     assert_eq!(share.open_read(&a).await.err(), Some(lost.clone()));
     assert_eq!(share.read_small(&a, 1).await.err(), Some(lost.clone()));
+    for mode in [
+        WorkOpen::CreateNew,
+        WorkOpen::Existing,
+        WorkOpen::CreateOrOpen,
+    ] {
+        assert_eq!(share.open_work(&a, mode).await.err(), Some(lost.clone()));
+    }
     assert_eq!(share.write_small(&a, b"x").await.err(), Some(lost.clone()));
     assert_eq!(
         share.write_small_replacing(&a, b"x").await.err(),

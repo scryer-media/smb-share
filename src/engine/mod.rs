@@ -6,6 +6,7 @@ use async_trait::async_trait;
 
 use crate::error::ShareError;
 use crate::path::{ShareName, SharePath};
+use crate::work::WorkOpen;
 
 #[cfg(feature = "test-support")]
 pub(crate) mod memory;
@@ -20,6 +21,18 @@ pub struct Capabilities {
     pub max_write: u32,
     /// The most bytes one read request returns.
     pub max_read: u32,
+    /// Asked for once, when the share is opened.
+    pub sparse_files: SparseFiles,
+}
+
+/// Whether the share's file system can leave the unwritten parts of a file
+/// without room on its disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SparseFiles {
+    Supported,
+    Unsupported,
+    /// The server would not say.
+    Unknown,
 }
 
 /// The protocol version in use.
@@ -106,6 +119,11 @@ pub(crate) trait Engine: Send + Sync {
         at: u64,
         identity: FileIdentity,
     ) -> Result<Box<dyn EngineWrite>, ShareError>;
+    async fn open_work(
+        &self,
+        path: &SharePath,
+        mode: WorkOpen,
+    ) -> Result<Box<dyn EngineWork>, ShareError>;
     /// Ends the session. Every later call is `ConnectionLost`.
     async fn close(&self);
 }
@@ -133,4 +151,20 @@ pub(crate) trait EngineWrite: Send {
     async fn finish(self: Box<Self>) -> Result<u64, ShareError>;
     /// Closes the file. What was written stays under its name.
     async fn abort(self: Box<Self>);
+}
+
+/// A file open for reading and writing at any position. Calls may overlap.
+/// Dropping it closes the file once every request it sent is answered.
+#[async_trait]
+pub(crate) trait EngineWork: Send + Sync {
+    /// Takes every byte or fails. The range ends at or below `i64::MAX`.
+    async fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), ShareError>;
+    /// The bytes read; fewer than asked for only at the end of the file. The
+    /// range ends at or below `i64::MAX`.
+    async fn read_at(&self, offset: u64, into: &mut [u8]) -> Result<usize, ShareError>;
+    /// `len` is at most `i64::MAX`.
+    async fn set_len(&self, len: u64) -> Result<(), ShareError>;
+    async fn len(&self) -> Result<u64, ShareError>;
+    async fn flush(&self) -> Result<(), ShareError>;
+    async fn close(self: Box<Self>) -> Result<(), ShareError>;
 }

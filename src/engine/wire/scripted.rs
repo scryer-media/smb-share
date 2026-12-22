@@ -1,0 +1,398 @@
+//! The server's end of a connection, for tests that decide each answer.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use smb2::msg::close::{CloseRequest, CloseResponse};
+use smb2::msg::create::{CreateAction, CreateRequest, CreateResponse};
+use smb2::msg::flush::FlushRequest;
+use smb2::msg::header::{ErrorResponse, Header};
+use smb2::msg::negotiate::NegotiateResponse;
+use smb2::msg::query_info::{InfoType, QueryInfoRequest, QueryInfoResponse};
+use smb2::msg::read::{ReadRequest, ReadResponse};
+use smb2::msg::session_setup::{SessionFlags, SessionSetupResponse};
+use smb2::msg::set_info::{SetInfoRequest, SetInfoResponse};
+use smb2::msg::tree_connect::{ShareType, TreeConnectResponse};
+use smb2::msg::write::{WriteRequest, WriteResponse};
+use smb2::pack::{FileTime, Guid, Pack, ReadCursor, Unpack, WriteCursor};
+use smb2::types::flags::{Capabilities, SecurityMode, ShareCapabilities, ShareFlags};
+use smb2::types::status::NtStatus;
+use smb2::types::{Command, Dialect, FileId, OplockLevel, SessionId, TreeId};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+use super::{WireEngine, connect};
+use crate::dial::{DialRefused, ShareDial, Stream};
+use crate::share::ConnectOptions;
+use crate::target::{Credentials, ShareTarget};
+
+/// Far more than any test has in flight, so a send never waits for the test to
+/// read it.
+const PIPE: usize = 64 * 1024 * 1024;
+const SESSION: SessionId = SessionId(5);
+pub(super) const MAX_TRANSFER: u32 = 512 * 1024;
+pub(super) const FILE: FileId = FileId {
+    persistent: 7,
+    volatile: 9,
+};
+
+/// How the server presents itself.
+#[derive(Clone, Copy)]
+pub(super) struct Script {
+    /// The credits each answer grants.
+    pub(super) grant: u16,
+    /// What the file system says it can do, or the status that refuses to.
+    pub(super) file_system: Result<u32, NtStatus>,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        Self {
+            grant: 512,
+            file_system: Ok(0),
+        }
+    }
+}
+
+pub(super) enum Asked {
+    Negotiate,
+    SessionSetup,
+    TreeConnect,
+    Create(CreateRequest),
+    Close(FileId),
+    Flush(FileId),
+    Read(ReadRequest),
+    Write(WriteRequest),
+    QueryInfo(QueryInfoRequest),
+    SetInfo(SetInfoRequest),
+}
+
+pub(super) struct Request {
+    header: Header,
+    pub(super) asked: Asked,
+}
+
+pub(super) struct Server {
+    stream: DuplexStream,
+    grant: u16,
+    /// The rest of a message that held several requests.
+    waiting: VecDeque<(Header, Vec<u8>)>,
+}
+
+/// A share open on a scripted server, with every request so far answered.
+pub(super) async fn connected(script: Script) -> (WireEngine, Server) {
+    let (near, far) = tokio::io::duplex(PIPE);
+    let mut server = Server {
+        stream: far,
+        grant: script.grant,
+        waiting: VecDeque::new(),
+    };
+    let (engine, ()) = tokio::join!(sign_in(near), server.open_share(script.file_system));
+    (engine, server)
+}
+
+/// Hands out the client's end of the connection, once.
+struct Near(Mutex<Option<DuplexStream>>);
+
+#[async_trait]
+impl ShareDial for Near {
+    async fn dial(&self, _target: &ShareTarget) -> Result<Box<dyn Stream>, DialRefused> {
+        let stream = self.0.lock().unwrap().take();
+        Ok(Box::new(stream.expect("one dial")))
+    }
+}
+
+async fn sign_in(stream: DuplexStream) -> WireEngine {
+    let target = ShareTarget {
+        host: "server".to_owned(),
+        port: 445,
+        share: "share".to_owned(),
+    };
+    // A guest session is the one kind that needs no keys on the server's side.
+    let guest = Credentials::new("Guest", "", "");
+    connect(
+        &Near(Mutex::new(Some(stream))),
+        &target,
+        &guest,
+        ConnectOptions::default(),
+    )
+    .await
+    .expect("the share opens")
+}
+
+fn parse<T: Unpack>(body: &[u8]) -> T {
+    T::unpack(&mut ReadCursor::new(body)).expect("a request that parses")
+}
+
+/// An ECHO answer: its length and nothing else.
+struct Echoed;
+
+impl Pack for Echoed {
+    fn pack(&self, cursor: &mut WriteCursor) {
+        cursor.write_u16_le(4);
+        cursor.write_u16_le(0);
+    }
+}
+
+impl Server {
+    async fn open_share(&mut self, file_system: Result<u32, NtStatus>) {
+        let hello = self.next().await;
+        assert!(matches!(hello.asked, Asked::Negotiate));
+        self.answer(
+            &hello,
+            &NegotiateResponse {
+                security_mode: SecurityMode::new(SecurityMode::SIGNING_ENABLED),
+                dialect_revision: Dialect::Smb3_1_1,
+                server_guid: Guid {
+                    data1: 1,
+                    data2: 2,
+                    data3: 3,
+                    data4: [4; 8],
+                },
+                capabilities: Capabilities::new(Capabilities::LARGE_MTU),
+                max_transact_size: 1024 * 1024,
+                max_read_size: MAX_TRANSFER,
+                max_write_size: MAX_TRANSFER,
+                system_time: 0,
+                server_start_time: 0,
+                security_buffer: Vec::new(),
+                negotiate_contexts: Vec::new(),
+            },
+        )
+        .await;
+        self.signed_in().await;
+        let tree = self.next().await;
+        assert!(matches!(tree.asked, Asked::TreeConnect));
+        self.answer(
+            &tree,
+            &TreeConnectResponse {
+                share_type: ShareType::Disk,
+                share_flags: ShareFlags::default(),
+                capabilities: ShareCapabilities::default(),
+                maximal_access: u32::MAX,
+            },
+        )
+        .await;
+
+        self.opened(FILE).await;
+        let query = self.next().await;
+        let Asked::QueryInfo(asked) = &query.asked else {
+            panic!("not a question about the file system");
+        };
+        assert_eq!(asked.info_type, InfoType::Filesystem);
+        match file_system {
+            Ok(flags) => {
+                let mut output_buffer = flags.to_le_bytes().to_vec();
+                output_buffer.extend_from_slice(&255u32.to_le_bytes());
+                output_buffer.extend_from_slice(&0u32.to_le_bytes());
+                self.answer(&query, &QueryInfoResponse { output_buffer })
+                    .await;
+            }
+            Err(status) => self.refuse(&query, status).await,
+        }
+        self.closed().await;
+    }
+
+    async fn signed_in(&mut self) {
+        let mut challenge = b"NTLMSSP\0".to_vec();
+        challenge.extend_from_slice(&2u32.to_le_bytes());
+        challenge.extend_from_slice(&[0; 20]);
+        for (status, flags, security_buffer) in [
+            (NtStatus::MORE_PROCESSING_REQUIRED, 0, challenge),
+            (NtStatus::SUCCESS, SessionFlags::IS_GUEST, Vec::new()),
+        ] {
+            let request = self.next().await;
+            assert!(matches!(request.asked, Asked::SessionSetup));
+            let body = SessionSetupResponse {
+                session_flags: SessionFlags(flags),
+                security_buffer,
+            };
+            self.reply(&request.header, status, &body).await;
+        }
+    }
+
+    async fn receive(&mut self) -> (Header, Vec<u8>) {
+        if let Some(request) = self.waiting.pop_front() {
+            return request;
+        }
+        let len = self.stream.read_u32().await.expect("a message");
+        let mut message = vec![0; len as usize];
+        self.stream
+            .read_exact(&mut message)
+            .await
+            .expect("the whole message");
+        let mut at = 0;
+        loop {
+            let header: Header = parse(&message[at..]);
+            let next = header.next_command as usize;
+            let end = if next == 0 { message.len() } else { at + next };
+            let body = message[at + Header::SIZE..end].to_vec();
+            self.waiting.push_back((header, body));
+            if next == 0 {
+                break;
+            }
+            at = end;
+        }
+        self.waiting.pop_front().expect("at least one request")
+    }
+
+    /// The next request. The client's own check that the server is there is
+    /// answered on the way.
+    pub(super) async fn next(&mut self) -> Request {
+        loop {
+            let (header, body) = self.receive().await;
+            let asked = match header.command {
+                Command::Echo => {
+                    self.reply(&header, NtStatus::SUCCESS, &Echoed).await;
+                    continue;
+                }
+                Command::Negotiate => Asked::Negotiate,
+                Command::SessionSetup => Asked::SessionSetup,
+                Command::TreeConnect => Asked::TreeConnect,
+                Command::Create => Asked::Create(parse(&body)),
+                Command::Close => Asked::Close(parse::<CloseRequest>(&body).file_id),
+                Command::Flush => Asked::Flush(parse::<FlushRequest>(&body).file_id),
+                Command::Read => Asked::Read(parse(&body)),
+                Command::Write => Asked::Write(parse(&body)),
+                Command::QueryInfo => Asked::QueryInfo(parse(&body)),
+                Command::SetInfo => Asked::SetInfo(parse(&body)),
+                other => panic!("an unexpected {other:?}"),
+            };
+            return Request { header, asked };
+        }
+    }
+
+    async fn reply(&mut self, to: &Header, status: NtStatus, body: &dyn Pack) {
+        let mut header = Header::new_request(to.command);
+        header.flags.set_response();
+        header.credits = self.grant;
+        header.status = status;
+        header.message_id = to.message_id;
+        header.session_id = SESSION;
+        header.tree_id = Some(TreeId(1));
+        let mut message = WriteCursor::new();
+        header.pack(&mut message);
+        body.pack(&mut message);
+        let message = message.into_inner();
+        let len = u32::try_from(message.len()).expect("a short message");
+        self.stream.write_u32(len).await.expect("send");
+        self.stream.write_all(&message).await.expect("send");
+    }
+
+    pub(super) async fn answer(&mut self, to: &Request, body: &dyn Pack) {
+        self.reply(&to.header, NtStatus::SUCCESS, body).await;
+    }
+
+    pub(super) async fn refuse(&mut self, to: &Request, status: NtStatus) {
+        let body = ErrorResponse {
+            error_context_count: 0,
+            error_data: Vec::new(),
+        };
+        self.reply(&to.header, status, &body).await;
+    }
+
+    /// Expects a file to be opened, and opens it as `file`.
+    pub(super) async fn opened(&mut self, file_id: FileId) -> CreateRequest {
+        let request = self.next().await;
+        let Asked::Create(asked) = &request.asked else {
+            panic!("not an open");
+        };
+        let asked = asked.clone();
+        let never = FileTime(0);
+        self.answer(
+            &request,
+            &CreateResponse {
+                oplock_level: OplockLevel::None,
+                flags: 0,
+                create_action: CreateAction::FileCreated,
+                creation_time: never,
+                last_access_time: never,
+                last_write_time: never,
+                change_time: never,
+                allocation_size: 0,
+                end_of_file: 0,
+                file_attributes: 0x80,
+                file_id,
+                create_contexts: Vec::new(),
+            },
+        )
+        .await;
+        asked
+    }
+
+    /// Expects a file to be closed, and closes it.
+    pub(super) async fn closed(&mut self) -> FileId {
+        let request = self.next().await;
+        let Asked::Close(file) = request.asked else {
+            panic!("not a close");
+        };
+        let never = FileTime(0);
+        self.answer(
+            &request,
+            &CloseResponse {
+                flags: 0,
+                creation_time: never,
+                last_access_time: never,
+                last_write_time: never,
+                change_time: never,
+                allocation_size: 0,
+                end_of_file: 0,
+                file_attributes: 0,
+            },
+        )
+        .await;
+        file
+    }
+
+    /// Expects a write, and leaves it unanswered.
+    pub(super) async fn write(&mut self) -> (Request, u64, Vec<u8>) {
+        let request = self.next().await;
+        let Asked::Write(asked) = &request.asked else {
+            panic!("not a write");
+        };
+        let (offset, data) = (asked.offset, asked.data.clone());
+        (request, offset, data)
+    }
+
+    pub(super) async fn wrote(&mut self, to: &Request, count: u32) {
+        let body = WriteResponse {
+            count,
+            remaining: 0,
+            write_channel_info_offset: 0,
+            write_channel_info_length: 0,
+        };
+        self.answer(to, &body).await;
+    }
+
+    pub(super) async fn read(&mut self, to: &Request, data: Vec<u8>) {
+        let body = ReadResponse {
+            data_offset: 0x50,
+            data_remaining: 0,
+            flags: 0,
+            data,
+        };
+        self.answer(to, &body).await;
+    }
+
+    /// Expects a question about the file's length, and answers with `bytes`.
+    pub(super) async fn length(&mut self, output_buffer: Vec<u8>) {
+        let request = self.next().await;
+        let Asked::QueryInfo(asked) = &request.asked else {
+            panic!("not a question about the file");
+        };
+        assert_eq!(
+            (asked.info_type, asked.file_info_class),
+            (InfoType::File, 5)
+        );
+        self.answer(&request, &QueryInfoResponse { output_buffer })
+            .await;
+    }
+
+    pub(super) async fn resized(&mut self, to: &Request) {
+        self.answer(to, &SetInfoResponse).await;
+    }
+
+    pub(super) async fn flushed(&mut self, to: &Request) {
+        self.answer(to, &Echoed).await;
+    }
+}

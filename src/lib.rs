@@ -23,17 +23,19 @@ mod place;
 mod share;
 mod target;
 mod upload;
+mod work;
 
 pub use dial::{DialRefused, ShareDial, Stream};
 #[cfg(feature = "test-support")]
 pub use engine::memory::MemoryShare;
-pub use engine::{Capabilities, Dialect, Entry, EntryKind, FileIdentity, Space};
+pub use engine::{Capabilities, Dialect, Entry, EntryKind, FileIdentity, Space, SparseFiles};
 pub use error::{Command, ResumeRefusal, ShareError, VerifyFailure};
 pub use path::{NamePolicy, NameRefused, ShareName, SharePath};
 pub use place::{Placement, Prefer};
 pub use share::{ConnectOptions, Listing, ReadHandle, Share};
 pub use target::{Credentials, ShareTarget};
 pub use upload::{Checkpoint, Delivered, Upload, UploadOptions, Verify};
+pub use work::{WorkHandle, WorkOpen};
 
 #[cfg(test)]
 mod tests {
