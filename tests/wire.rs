@@ -273,6 +273,14 @@ scenarios! {
     a_work_file_is_written_in_any_order(30_000_000);
     a_work_file_grows_and_shrinks;
     a_work_file_is_opened_the_way_it_was_asked;
+    an_open_file_says_what_it_is;
+    a_file_moves_under_its_open_handles;
+    a_file_is_removed_under_its_open_handles;
+    a_folder_goes_with_everything_in_it;
+    the_read_only_attribute_is_set_and_cleared;
+    an_open_file_is_marked_read_only;
+    room_is_set_aside_for_a_work_file;
+    a_work_file_is_marked_sparse;
     writers_and_readers_of_one_work_file_do_not_mix(3_000_000);
 }
 

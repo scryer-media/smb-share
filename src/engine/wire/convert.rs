@@ -141,6 +141,29 @@ pub(super) fn flush_status(status: NtStatus) -> ShareError {
     }
 }
 
+/// What a refused mark for sparse files means. The request is one a server may
+/// not have, and one a file system may not take.
+pub(super) fn sparse_status(status: NtStatus) -> ShareError {
+    match status {
+        NtStatus::NOT_SUPPORTED | NtStatus::INVALID_DEVICE_REQUEST | NtStatus::NOT_IMPLEMENTED => {
+            ShareError::SparseUnsupported
+        }
+        other => self::status(WireCommand::Ioctl, other),
+    }
+}
+
+/// What a refused allocation means. A server may not have the request, or not
+/// know this kind of information.
+pub(super) fn reserve_status(status: NtStatus) -> ShareError {
+    match status {
+        NtStatus::NOT_SUPPORTED
+        | NtStatus::INVALID_DEVICE_REQUEST
+        | NtStatus::NOT_IMPLEMENTED
+        | NtStatus::INVALID_INFO_CLASS => ShareError::ReserveUnsupported,
+        other => self::status(WireCommand::SetInfo, other),
+    }
+}
+
 /// What a failed server copy means. The request is the one this server may not
 /// have at all.
 pub(super) fn copy_error(error: Error) -> ShareError {
@@ -250,6 +273,33 @@ mod tests {
             ShareError::AlreadyExists
         );
         assert_eq!(link_status(NOT_SAME_DEVICE), ShareError::DifferentShare);
+    }
+
+    #[test]
+    fn a_mark_or_an_allocation_refused_as_a_request_means_there_is_none() {
+        for number in [0xC000_00BB, 0xC000_0010, 0xC000_0002] {
+            let status = NtStatus(number);
+            assert_eq!(sparse_status(status), ShareError::SparseUnsupported);
+            assert_eq!(reserve_status(status), ShareError::ReserveUnsupported);
+        }
+        let unknown_class = NtStatus(0xC000_0003);
+        assert_eq!(
+            reserve_status(unknown_class),
+            ShareError::ReserveUnsupported
+        );
+        assert_eq!(
+            sparse_status(unknown_class),
+            ShareError::Protocol {
+                command: Command::Ioctl,
+                status: 0xC000_0003
+            }
+        );
+        for (status, meaning) in [
+            (NtStatus::DISK_FULL, ShareError::NoRoom),
+            (QUOTA_EXCEEDED, ShareError::QuotaExceeded),
+        ] {
+            assert_eq!(reserve_status(status), meaning);
+        }
     }
 
     #[test]

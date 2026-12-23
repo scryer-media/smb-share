@@ -4,11 +4,15 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use smb2::FileAttributes;
 use smb2::msg::close::{CloseRequest, CloseResponse};
 use smb2::msg::create::{CreateAction, CreateRequest, CreateResponse};
+use smb2::msg::directory_info::{DirectoryInfoEntry, pack_entries};
 use smb2::msg::flush::FlushRequest;
 use smb2::msg::header::{ErrorResponse, Header};
+use smb2::msg::ioctl::{IoctlRequest, IoctlResponse};
 use smb2::msg::negotiate::NegotiateResponse;
+use smb2::msg::query_directory::{QueryDirectoryRequest, QueryDirectoryResponse};
 use smb2::msg::query_info::{InfoType, QueryInfoRequest, QueryInfoResponse};
 use smb2::msg::read::{ReadRequest, ReadResponse};
 use smb2::msg::session_setup::{SessionFlags, SessionSetupResponse};
@@ -35,6 +39,11 @@ pub(super) const FILE: FileId = FileId {
     persistent: 7,
     volatile: 9,
 };
+
+/// The volume every file is on.
+pub(super) const VOLUME: u32 = 0x1234;
+/// When every listed entry was created: a day after SMB times begin.
+pub(super) const CREATED: u64 = 864_000_000_000;
 
 /// How the server presents itself.
 #[derive(Clone, Copy)]
@@ -65,6 +74,8 @@ pub(super) enum Asked {
     Write(WriteRequest),
     QueryInfo(QueryInfoRequest),
     SetInfo(SetInfoRequest),
+    QueryDirectory(QueryDirectoryRequest),
+    Ioctl(IoctlRequest),
 }
 
 pub(super) struct Request {
@@ -256,6 +267,8 @@ impl Server {
                 Command::Write => Asked::Write(parse(&body)),
                 Command::QueryInfo => Asked::QueryInfo(parse(&body)),
                 Command::SetInfo => Asked::SetInfo(parse(&body)),
+                Command::QueryDirectory => Asked::QueryDirectory(parse(&body)),
+                Command::Ioctl => Asked::Ioctl(parse(&body)),
                 other => panic!("an unexpected {other:?}"),
             };
             return Request { header, asked };
@@ -283,6 +296,12 @@ impl Server {
         self.reply(&to.header, NtStatus::SUCCESS, body).await;
     }
 
+    /// An answer that holds less than there is.
+    pub(super) async fn answer_in_part(&mut self, to: &Request, body: &dyn Pack) {
+        self.reply(&to.header, NtStatus::BUFFER_OVERFLOW, body)
+            .await;
+    }
+
     pub(super) async fn refuse(&mut self, to: &Request, status: NtStatus) {
         let body = ErrorResponse {
             error_context_count: 0,
@@ -293,6 +312,22 @@ impl Server {
 
     /// Expects a file to be opened, and opens it as `file`.
     pub(super) async fn opened(&mut self, file_id: FileId) -> CreateRequest {
+        self.opened_with(file_id, 0).await
+    }
+
+    /// The same, for a file that holds `end_of_file` bytes.
+    pub(super) async fn opened_with(&mut self, file_id: FileId, end_of_file: u64) -> CreateRequest {
+        self.opened_as(file_id, end_of_file, FileAttributes::NORMAL)
+            .await
+    }
+
+    /// The same, for something with these attributes.
+    pub(super) async fn opened_as(
+        &mut self,
+        file_id: FileId,
+        end_of_file: u64,
+        file_attributes: u32,
+    ) -> CreateRequest {
         let request = self.next().await;
         let Asked::Create(asked) = &request.asked else {
             panic!("not an open");
@@ -310,8 +345,8 @@ impl Server {
                 last_write_time: never,
                 change_time: never,
                 allocation_size: 0,
-                end_of_file: 0,
-                file_attributes: 0x80,
+                end_of_file,
+                file_attributes,
                 file_id,
                 create_contexts: Vec::new(),
             },
@@ -376,16 +411,119 @@ impl Server {
 
     /// Expects a question about the file's length, and answers with `bytes`.
     pub(super) async fn length(&mut self, output_buffer: Vec<u8>) {
+        self.told(InfoType::File, 5, output_buffer).await;
+    }
+
+    /// Expects a question of this class, and answers it.
+    pub(super) async fn told(&mut self, info_type: InfoType, class: u8, output_buffer: Vec<u8>) {
+        let request = self.question(info_type, class).await;
+        self.answer(&request, &QueryInfoResponse { output_buffer })
+            .await;
+    }
+
+    /// Expects a question of this class, and leaves it unanswered.
+    pub(super) async fn question(&mut self, info_type: InfoType, class: u8) -> Request {
         let request = self.next().await;
         let Asked::QueryInfo(asked) = &request.asked else {
             panic!("not a question about the file");
         };
-        assert_eq!(
-            (asked.info_type, asked.file_info_class),
-            (InfoType::File, 5)
-        );
-        self.answer(&request, &QueryInfoResponse { output_buffer })
+        assert_eq!((asked.info_type, asked.file_info_class), (info_type, class));
+        request
+    }
+
+    /// Expects something about an open file to be set, and sets it. Returns
+    /// the class and the value.
+    pub(super) async fn set(&mut self) -> (u8, Vec<u8>) {
+        let request = self.next().await;
+        let Asked::SetInfo(asked) = &request.asked else {
+            panic!("nothing is set");
+        };
+        let set = (asked.file_info_class, asked.buffer.clone());
+        self.resized(&request).await;
+        set
+    }
+
+    /// Expects a `stat`, and answers with these attributes and the volume
+    /// [`VOLUME`]. Returns the name asked about.
+    pub(super) async fn stated(&mut self, attributes: u32) -> String {
+        let asked = self.opened(FILE).await;
+        let mut basic = vec![0; 40];
+        basic[32..36].copy_from_slice(&attributes.to_le_bytes());
+        self.told(InfoType::File, 4, basic).await;
+        let mut standard = vec![0; 24];
+        standard[21] = u8::from(attributes & FileAttributes::DIRECTORY != 0);
+        self.told(InfoType::File, 5, standard).await;
+        self.told(InfoType::File, 6, 1u64.to_le_bytes().to_vec())
             .await;
+        let mut volume = vec![0; 18];
+        volume[8..12].copy_from_slice(&VOLUME.to_le_bytes());
+        self.told(InfoType::Filesystem, 1, volume).await;
+        self.told(InfoType::File, 35, vec![0; 8]).await;
+        self.closed().await;
+        asked.name
+    }
+
+    /// Expects to be asked which file is open, and answers `number` on
+    /// [`VOLUME`].
+    pub(super) async fn numbered(&mut self, number: u64) {
+        self.told(InfoType::File, 6, number.to_le_bytes().to_vec())
+            .await;
+        let mut volume = vec![0; 18];
+        volume[8..12].copy_from_slice(&VOLUME.to_le_bytes());
+        self.told(InfoType::Filesystem, 1, volume).await;
+    }
+
+    /// Expects the next part of a listing, and answers with these entries, or
+    /// that there are no more.
+    pub(super) async fn listed(&mut self, file: FileId, entries: &[(&str, u32)]) {
+        let request = self.next().await;
+        let Asked::QueryDirectory(asked) = &request.asked else {
+            panic!("not a listing");
+        };
+        assert_eq!(asked.file_id, file);
+        if entries.is_empty() {
+            return self.refuse(&request, NtStatus::NO_MORE_FILES).await;
+        }
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(name, attributes)| DirectoryInfoEntry {
+                file_attributes: *attributes,
+                file_id: Some(1),
+                file_name: (*name).to_owned(),
+                creation_time: FileTime(CREATED),
+                ..DirectoryInfoEntry::default()
+            })
+            .collect();
+        let output_buffer = pack_entries(asked.file_information_class, &entries).unwrap();
+        self.answer(&request, &QueryDirectoryResponse { output_buffer })
+            .await;
+    }
+
+    /// Expects a removal, and carries it out.
+    pub(super) async fn removed(&mut self) -> CreateRequest {
+        let asked = self.opened(FILE).await;
+        assert_eq!(self.set().await, (13, vec![1]));
+        self.closed().await;
+        asked
+    }
+
+    /// Expects a request to a file's file system, and carries it out.
+    pub(super) async fn controlled(&mut self, to: &Request) {
+        self.controlled_with(to, Vec::new()).await;
+    }
+
+    /// The same, with something to say.
+    pub(super) async fn controlled_with(&mut self, to: &Request, output_data: Vec<u8>) {
+        let Asked::Ioctl(asked) = &to.asked else {
+            panic!("not a control request");
+        };
+        let body = IoctlResponse {
+            ctl_code: asked.ctl_code,
+            file_id: asked.file_id,
+            flags: 0,
+            output_data,
+        };
+        self.answer(to, &body).await;
     }
 
     pub(super) async fn resized(&mut self, to: &Request) {

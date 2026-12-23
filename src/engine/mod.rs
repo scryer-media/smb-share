@@ -59,6 +59,25 @@ pub struct Entry {
     pub kind: EntryKind,
     pub size: u64,
     pub modified: SystemTime,
+    /// When it was last read, as far as the server keeps track. Always `None`
+    /// from a listing, which does not carry it.
+    pub accessed: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    /// Whether it carries the read-only attribute.
+    pub read_only: bool,
+    pub identity: Option<FileIdentity>,
+}
+
+/// What the server says about an open file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFacts {
+    pub size: u64,
+    pub modified: SystemTime,
+    /// When it was last read, as far as the server keeps track.
+    pub accessed: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    /// Whether it carries the read-only attribute.
+    pub read_only: bool,
     pub identity: Option<FileIdentity>,
 }
 
@@ -99,15 +118,20 @@ pub(crate) trait Engine: Send + Sync {
     async fn create_dir(&self, path: &SharePath) -> Result<(), ShareError>;
     async fn remove_file(&self, path: &SharePath) -> Result<(), ShareError>;
     async fn remove_empty_dir(&self, path: &SharePath) -> Result<(), ShareError>;
+    /// Removes a link, never what it leads to.
+    async fn remove_link(&self, path: &SharePath) -> Result<(), ShareError>;
     /// Files and folders.
     async fn rename_no_replace(&self, from: &SharePath, to: &SharePath) -> Result<(), ShareError>;
     /// Files only: a folder at either end is `IsADirectory`.
     async fn rename_replace(&self, from: &SharePath, to: &SharePath) -> Result<(), ShareError>;
     async fn hard_link(&self, from: &SharePath, to: &SharePath) -> Result<(), ShareError>;
     /// The bytes copied. Never overwrites `to`.
+    /// `IsALink` when either name is a link's.
     async fn server_copy(&self, from: &SharePath, to: &SharePath) -> Result<u64, ShareError>;
     async fn set_modified(&self, path: &SharePath, at: SystemTime) -> Result<(), ShareError>;
-    async fn clear_read_only(&self, path: &SharePath) -> Result<(), ShareError>;
+    async fn set_read_only(&self, path: &SharePath, read_only: bool) -> Result<(), ShareError>;
+    /// This and every other way to open a file answers `IsALink` for a link,
+    /// and leaves what it leads to alone.
     async fn open_read(&self, path: &SharePath) -> Result<Box<dyn EngineRead>, ShareError>;
     /// `AlreadyExists` when anything has the name.
     async fn create_exclusive(&self, path: &SharePath) -> Result<Box<dyn EngineWrite>, ShareError>;
@@ -134,6 +158,7 @@ pub(crate) trait EngineRead: Send {
     fn size(&self) -> u64;
     /// Up to `len` bytes from `offset`; fewer only at the end of the file.
     async fn read_at(&mut self, offset: u64, len: u32) -> Result<Vec<u8>, ShareError>;
+    async fn facts(&mut self) -> Result<FileFacts, ShareError>;
     async fn close(self: Box<Self>);
 }
 
@@ -165,6 +190,13 @@ pub(crate) trait EngineWork: Send + Sync {
     /// `len` is at most `i64::MAX`.
     async fn set_len(&self, len: u64) -> Result<(), ShareError>;
     async fn len(&self) -> Result<u64, ShareError>;
+    async fn facts(&self) -> Result<FileFacts, ShareError>;
+    async fn mark_sparse(&self) -> Result<(), ShareError>;
+    /// Leaves the handle able to write.
+    async fn set_read_only(&self, read_only: bool) -> Result<(), ShareError>;
+    /// Sets room aside for the first `len` bytes and makes the file at least
+    /// that long. `len` is at most `i64::MAX`.
+    async fn reserve(&self, len: u64) -> Result<(), ShareError>;
     async fn flush(&self) -> Result<(), ShareError>;
     async fn close(self: Box<Self>) -> Result<(), ShareError>;
 }

@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use aws_lc_rs::digest::{self, SHA256};
 
-use crate::engine::{Engine, EngineWrite, FileIdentity};
+use crate::engine::{Engine, EngineWrite, EntryKind, FileIdentity};
 use crate::error::{ResumeRefusal, ShareError, VerifyFailure};
 use crate::path::{NamePolicy, ShareName, SharePath};
 
@@ -151,7 +151,7 @@ impl Upload {
                         resumable: false,
                     });
                 }
-                Err(ShareError::AlreadyExists) => {}
+                Err(ShareError::AlreadyExists | ShareError::IsALink) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -353,6 +353,10 @@ async fn hash_prefix(
         Err(ShareError::NotFound) => return Err(refused(ResumeRefusal::Missing)),
         found => found?,
     };
+    match found.kind {
+        EntryKind::Link => return Err(ShareError::IsALink),
+        EntryKind::File | EntryKind::Dir => {}
+    }
     match found.identity {
         None => return Err(refused(ResumeRefusal::IdentityUnavailable)),
         Some(identity) if identity != checkpoint.identity => {

@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use smb_share::{
     Checkpoint, Entry, EntryKind, NamePolicy, NameRefused, Placement, Prefer, ResumeRefusal, Share,
-    ShareError, ShareName, SharePath, UploadOptions, Verify, WorkHandle, WorkOpen,
+    ShareError, ShareName, SharePath, SparseFiles, UploadOptions, Verify, WorkHandle, WorkOpen,
 };
 use tokio::task::JoinSet;
 
@@ -611,6 +611,8 @@ pub async fn a_listing_says_what_stat_says(share: &Share, dir: &SharePath, count
         assert!(entry.identity.is_some());
         assert_eq!(entry.identity, stat.identity, "{name}");
         assert_eq!(entry.modified, stat.modified, "{name}");
+        assert_eq!(entry.created, stat.created, "{name}");
+        assert_eq!(entry.read_only, stat.read_only, "{name}");
         assert_eq!(entry.kind, stat.kind, "{name}");
         if index == 0 {
             assert_eq!(entry.kind, EntryKind::Dir);
@@ -970,6 +972,7 @@ pub async fn a_work_file_is_opened_the_way_it_was_asked(share: &Share, dir: &Sha
         WorkOpen::CreateNew,
         WorkOpen::Existing,
         WorkOpen::CreateOrOpen,
+        WorkOpen::Replace,
     ];
     assert_eq!(
         open(&name, WorkOpen::Existing).await,
@@ -985,18 +988,17 @@ pub async fn a_work_file_is_opened_the_way_it_was_asked(share: &Share, dir: &Sha
 
     let file = work(share, &name, WorkOpen::CreateOrOpen).await;
     file.write_at(0, b"bytes").await.expect("write");
-    // One at a time, and nobody moves or removes it meanwhile.
-    for mode in [WorkOpen::Existing, WorkOpen::CreateOrOpen] {
+    // One at a time, and a refused one cuts nothing.
+    for mode in [
+        WorkOpen::Existing,
+        WorkOpen::CreateOrOpen,
+        WorkOpen::Replace,
+    ] {
         assert_eq!(open(&name, mode).await, Some(ShareError::InUse));
     }
-    assert_eq!(
-        share.rename_no_replace(&name, &at(dir, "moved")).await,
-        Err(ShareError::InUse)
-    );
-    assert_eq!(share.remove_file(&name).await, Err(ShareError::InUse));
+    assert_eq!(read_work(&file, 0, 10).await, b"bytes");
     file.close().await.expect("close");
 
-    // Nothing that is there is ever cut.
     assert_eq!(
         open(&name, WorkOpen::CreateNew).await,
         Some(ShareError::AlreadyExists)
@@ -1007,17 +1009,269 @@ pub async fn a_work_file_is_opened_the_way_it_was_asked(share: &Share, dir: &Sha
         // Dropped, not closed: the next open finds it free.
         drop(file);
     }
-    share.remove_file(&name).await.expect("remove");
+    // Cut when it is there, and made when it is not.
+    for _ in 0..2 {
+        let file = work(share, &name, WorkOpen::Replace).await;
+        assert_eq!(file.len().await, Ok(0));
+        file.write_at(0, b"new").await.expect("write");
+        assert_eq!(read_work(&file, 0, 10).await, b"new");
+        file.close().await.expect("close");
+        assert_eq!(read_all(share, &name).await, b"new");
+        share.remove_file(&name).await.expect("remove");
+    }
 
     for folder in [&path(""), dir] {
         assert_eq!(
             open(folder, WorkOpen::CreateNew).await,
             Some(ShareError::AlreadyExists)
         );
-        for mode in [WorkOpen::Existing, WorkOpen::CreateOrOpen] {
+        for mode in [
+            WorkOpen::Existing,
+            WorkOpen::CreateOrOpen,
+            WorkOpen::Replace,
+        ] {
             assert_eq!(open(folder, mode).await, Some(ShareError::IsADirectory));
         }
     }
+}
+
+/// The facts of an open file are what `stat` says of its name.
+pub async fn an_open_file_says_what_it_is(share: &Share, dir: &SharePath) {
+    let name = at(dir, "work");
+    let file = work(share, &name, WorkOpen::CreateNew).await;
+    file.write_at(100, b"end").await.expect("write");
+    file.flush().await.expect("flush");
+    let facts = file.facts().await.expect("facts");
+    assert_eq!(facts.size, 103);
+    assert!(!facts.read_only);
+    let stat = share.stat(&name).await.expect("stat");
+    assert_eq!(facts.identity, stat.identity);
+    assert_eq!(facts.created, stat.created);
+    assert_eq!(stat.size, 103);
+    file.close().await.expect("close");
+
+    share.set_read_only(&name, true).await.expect("read-only");
+    let stat = share.stat(&name).await.expect("stat");
+    let reader = share.open_read(&name).await.expect("open");
+    let read = reader.facts().await.expect("facts");
+    assert_eq!((read.size, read.read_only), (103, true));
+    assert_eq!(read.identity, facts.identity);
+    assert_eq!(read.modified, stat.modified);
+    assert_eq!(read.created, stat.created);
+    reader.close().await;
+    share.set_read_only(&name, false).await.expect("writable");
+}
+
+/// A handle that is open on a file neither keeps it from getting another name
+/// nor loses it by that.
+pub async fn a_file_moves_under_its_open_handles(share: &Share, dir: &SharePath) {
+    let (first, second, third) = (at(dir, "first"), at(dir, "second"), at(dir, "third"));
+    let file = work(share, &first, WorkOpen::CreateNew).await;
+    file.write_at(0, b"before").await.expect("write");
+    file.flush().await.expect("flush");
+    let reader = share.open_read(&first).await.expect("open");
+
+    share
+        .rename_no_replace(&first, &second)
+        .await
+        .expect("rename");
+    share.write_small(&first, b"other").await.expect("write");
+    file.write_at(6, b" and after").await.expect("write");
+    file.flush().await.expect("flush");
+    assert_eq!(reader.read_at(0, 6).await.expect("read"), b"before");
+
+    share.write_small(&third, b"old").await.expect("write");
+    share.rename_replace(&second, &third).await.expect("rename");
+    file.write_at(0, b"BEFORE").await.expect("write");
+    assert_eq!(read_work(&file, 0, 100).await, b"BEFORE and after");
+    let facts = file.facts().await.expect("facts");
+    file.close().await.expect("close");
+    assert_eq!(reader.read_at(0, 6).await.expect("read"), b"BEFORE");
+    reader.close().await;
+
+    assert_eq!(names(share, dir).await, ["first", "third"]);
+    assert_eq!(read_all(share, &third).await, b"BEFORE and after");
+    assert_eq!(read_all(share, &first).await, b"other");
+    let stat = share.stat(&third).await.expect("stat");
+    assert_eq!(stat.identity, facts.identity);
+}
+
+/// Whether a server gives up the name of an open file at once is its own
+/// matter. It is free when the handles are closed, and the one refusal on the
+/// way there is `InUse`.
+pub async fn a_file_is_removed_under_its_open_handles(share: &Share, dir: &SharePath) {
+    let name = at(dir, "work");
+    let file = work(share, &name, WorkOpen::CreateNew).await;
+    file.write_at(0, b"bytes").await.expect("write");
+    let reader = share.open_read(&name).await.expect("open");
+    share.remove_file(&name).await.expect("remove");
+    assert_eq!(read_work(&file, 0, 10).await, b"bytes");
+    assert_eq!(reader.read_at(0, 5).await.expect("read"), b"bytes");
+    reader.close().await;
+    file.close().await.expect("close");
+    assert_eq!(names(share, dir).await, Vec::<String>::new());
+
+    let (new, target) = (at(dir, "new"), at(dir, "target"));
+    share.write_small(&new, b"new").await.expect("write");
+    share.write_small(&target, b"old").await.expect("write");
+    let reader = share.open_read(&target).await.expect("open");
+    let replaced = share.rename_replace(&new, &target).await;
+    assert_eq!(reader.read_at(0, 3).await.expect("read"), b"old");
+    reader.close().await;
+    match replaced {
+        Ok(()) => {}
+        Err(ShareError::InUse) => share.rename_replace(&new, &target).await.expect("rename"),
+        Err(error) => panic!("{error}"),
+    }
+    assert_eq!(names(share, dir).await, ["target"]);
+    assert_eq!(read_all(share, &target).await, b"new");
+}
+
+pub async fn a_folder_goes_with_everything_in_it(share: &Share, dir: &SharePath) {
+    let top = at(dir, "top");
+    assert_eq!(share.remove_dir_all(&top).await, Err(ShareError::NotFound));
+    assert_eq!(
+        share.remove_dir_all(&path("")).await,
+        Err(ShareError::AccessDenied)
+    );
+    let beside = at(dir, "beside");
+    share.write_small(&beside, b"stays").await.expect("write");
+    assert_eq!(
+        share.remove_dir_all(&beside).await,
+        Err(ShareError::NotADirectory)
+    );
+
+    share.create_dir(&top).await.expect("create");
+    share.remove_dir_all(&top).await.expect("an empty one");
+    assert_eq!(names(share, dir).await, ["beside"]);
+
+    // Deeper than any number of listings it could keep open, with something
+    // on both sides of the way down.
+    let mut at_depth = top.clone();
+    for _ in 0..30 {
+        share.create_dir_all(&at_depth).await.expect("create");
+        for file in ["a", "z"] {
+            share
+                .write_small(&at(&at_depth, file), b"x")
+                .await
+                .expect("write");
+        }
+        share.create_dir(&at(&at_depth, "y")).await.expect("create");
+        at_depth = at(&at_depth, "m");
+    }
+    for index in 0..150 {
+        let file = at(&top, &format!("file {index}"));
+        share.write_small(&file, b"x").await.expect("write");
+    }
+    for locked in [at(&top, "a"), at(&top, "m/z"), at(&top, "m/y")] {
+        share.set_read_only(&locked, true).await.expect("read-only");
+    }
+    share.remove_dir_all(&top).await.expect("remove");
+    assert_eq!(names(share, dir).await, ["beside"]);
+    assert_eq!(read_all(share, &beside).await, b"stays");
+}
+
+pub async fn the_read_only_attribute_is_set_and_cleared(share: &Share, dir: &SharePath) {
+    let file = at(dir, "file");
+    assert_eq!(
+        share.set_read_only(&file, true).await,
+        Err(ShareError::NotFound)
+    );
+    share.write_small(&file, b"bytes").await.expect("write");
+    let modified = share.stat(&file).await.expect("stat").modified;
+    for read_only in [true, true, false, false, true] {
+        share.set_read_only(&file, read_only).await.expect("set");
+        let stat = share.stat(&file).await.expect("stat");
+        assert_eq!((stat.read_only, stat.modified), (read_only, modified));
+        assert_eq!(entries(share, dir).await["file"].read_only, read_only);
+    }
+    for mode in [
+        WorkOpen::Existing,
+        WorkOpen::CreateOrOpen,
+        WorkOpen::Replace,
+    ] {
+        assert_eq!(
+            share.open_work(&file, mode).await.err(),
+            Some(ShareError::AccessDenied)
+        );
+    }
+    assert_eq!(read_all(share, &file).await, b"bytes");
+    assert_eq!(share.remove_file(&file).await, Err(ShareError::ReadOnly));
+    share.set_read_only(&file, false).await.expect("clear");
+    share.remove_file(&file).await.expect("remove");
+}
+
+/// The attribute goes to the open file and not to what has its old name, and
+/// the handle that set it can still write.
+pub async fn an_open_file_is_marked_read_only(share: &Share, dir: &SharePath) {
+    let (first, second) = (at(dir, "first"), at(dir, "second"));
+    let file = work(share, &first, WorkOpen::CreateNew).await;
+    file.write_at(0, b"before").await.expect("write");
+    share
+        .rename_no_replace(&first, &second)
+        .await
+        .expect("rename");
+    share.write_small(&first, b"other").await.expect("write");
+
+    for read_only in [true, true, false, false, true] {
+        file.set_read_only(read_only).await.expect("set");
+        assert_eq!(file.facts().await.expect("facts").read_only, read_only);
+        let entries = entries(share, dir).await;
+        assert_eq!(entries["second"].read_only, read_only);
+        assert!(!entries["first"].read_only);
+    }
+    file.write_at(6, b" and after").await.expect("write");
+    file.write_at(20, b"far").await.expect("write");
+    file.set_len(16).await.expect("shrink");
+    file.flush().await.expect("flush");
+    assert_eq!(read_work(&file, 0, 100).await, b"before and after");
+    file.close().await.expect("close");
+
+    assert_eq!(
+        share.open_work(&second, WorkOpen::Existing).await.err(),
+        Some(ShareError::AccessDenied)
+    );
+    assert_eq!(read_all(share, &second).await, b"before and after");
+    share.set_read_only(&second, false).await.expect("clear");
+}
+
+pub async fn room_is_set_aside_for_a_work_file(share: &Share, dir: &SharePath) {
+    let file = work(share, &at(dir, "work"), WorkOpen::CreateNew).await;
+    file.write_at(0, b"bytes").await.expect("write");
+    file.reserve(100_000).await.expect("reserve");
+    assert_eq!(file.len().await, Ok(100_000));
+    assert_eq!(read_work(&file, 0, 8).await, b"bytes\0\0\0");
+    for shorter in [0, 10, 100_000] {
+        file.reserve(shorter).await.expect("reserve");
+        assert_eq!(file.len().await, Ok(100_000));
+    }
+    assert_eq!(read_work(&file, 0, 5).await, b"bytes");
+    let last = i64::MAX.unsigned_abs();
+    assert_eq!(
+        file.reserve(last + 1).await,
+        Err(ShareError::TooLarge {
+            size: last + 1,
+            cap: last
+        })
+    );
+    file.close().await.expect("close");
+}
+
+/// The answer agrees with what the share said it has.
+pub async fn a_work_file_is_marked_sparse(share: &Share, dir: &SharePath) {
+    let file = work(share, &at(dir, "work"), WorkOpen::CreateNew).await;
+    file.write_at(0, b"bytes").await.expect("write");
+    match (share.capabilities().sparse_files, file.mark_sparse().await) {
+        (SparseFiles::Supported | SparseFiles::Unknown, Ok(())) => {
+            file.mark_sparse().await.expect("again");
+        }
+        (SparseFiles::Unsupported | SparseFiles::Unknown, Err(ShareError::SparseUnsupported)) => {}
+        (said, answered) => panic!("{said:?}, {answered:?}"),
+    }
+    file.write_at(1_000_000, b"far").await.expect("write");
+    assert_eq!(read_work(&file, 0, 8).await, b"bytes\0\0\0");
+    assert_eq!(read_work(&file, 999_999, 9).await, b"\0far");
+    file.close().await.expect("close");
 }
 
 pub async fn writers_and_readers_of_one_work_file_do_not_mix(
@@ -1069,6 +1323,11 @@ pub async fn every_call_says_the_connection_is_lost(share: &Share, dir: &SharePa
     assert_eq!(share.create_dir_all(&a).await.err(), Some(lost.clone()));
     assert_eq!(share.remove_file(&a).await.err(), Some(lost.clone()));
     assert_eq!(share.remove_empty_dir(&a).await.err(), Some(lost.clone()));
+    assert_eq!(share.remove_dir_all(&a).await.err(), Some(lost.clone()));
+    assert_eq!(
+        share.set_read_only(&a, true).await.err(),
+        Some(lost.clone())
+    );
     assert_eq!(
         share.rename_no_replace(&a, &b).await.err(),
         Some(lost.clone())
@@ -1086,6 +1345,7 @@ pub async fn every_call_says_the_connection_is_lost(share: &Share, dir: &SharePa
         WorkOpen::CreateNew,
         WorkOpen::Existing,
         WorkOpen::CreateOrOpen,
+        WorkOpen::Replace,
     ] {
         assert_eq!(share.open_work(&a, mode).await.err(), Some(lost.clone()));
     }

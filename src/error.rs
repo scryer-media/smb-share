@@ -34,6 +34,9 @@ pub enum ShareError {
     NotADirectory,
     #[error("is a folder")]
     IsADirectory,
+    /// The name is a link's. Files are only opened under their own names.
+    #[error("is a link")]
+    IsALink,
     #[error("the folder is not empty")]
     DirectoryNotEmpty,
     #[error("the file is in use")]
@@ -63,6 +66,12 @@ pub enum ShareError {
     /// The server has no way to say that a file's bytes are on its disk.
     #[error("the server does not support flushing a file")]
     FlushUnsupported,
+    /// The share's file system, or the server, has no sparse files.
+    #[error("the share does not support sparse files")]
+    SparseUnsupported,
+    /// The server has no way to set room aside for a file.
+    #[error("the server does not support reserving room for a file")]
+    ReserveUnsupported,
     #[error("the uploaded file failed its check: {0}")]
     VerifyFailed(VerifyFailure),
     #[error("the upload cannot be resumed: {0}")]
@@ -106,6 +115,7 @@ impl ShareError {
             | Self::AlreadyExists
             | Self::NotADirectory
             | Self::IsADirectory
+            | Self::IsALink
             | Self::DirectoryNotEmpty
             | Self::InUse
             | Self::ReadOnly
@@ -118,6 +128,8 @@ impl ShareError {
             | Self::TooLarge { .. }
             | Self::ShortWrite { .. }
             | Self::FlushUnsupported
+            | Self::SparseUnsupported
+            | Self::ReserveUnsupported
             | Self::VerifyFailed(_)
             | Self::ResumeRefused(_)
             | Self::CheckpointUnreadable
@@ -204,6 +216,7 @@ mod tests {
             ShareError::AlreadyExists,
             ShareError::NotADirectory,
             ShareError::IsADirectory,
+            ShareError::IsALink,
             ShareError::DirectoryNotEmpty,
             ShareError::InUse,
             ShareError::ReadOnly,
@@ -216,6 +229,8 @@ mod tests {
             ShareError::TooLarge { size: 2, cap: 1 },
             ShareError::ShortWrite { sent: 2, wrote: 1 },
             ShareError::FlushUnsupported,
+            ShareError::SparseUnsupported,
+            ShareError::ReserveUnsupported,
             ShareError::VerifyFailed(VerifyFailure::ContentDiffers),
             ShareError::ResumeRefused(ResumeRefusal::Missing),
             ShareError::CheckpointUnreadable,

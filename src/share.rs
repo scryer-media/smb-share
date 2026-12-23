@@ -6,10 +6,13 @@ use std::time::SystemTime;
 use tokio::sync::Mutex;
 
 use crate::dial::ShareDial;
-use crate::engine::{Capabilities, Engine, EngineRead, Entry, EntryKind, ListCursor, Space, wire};
+use crate::engine::{
+    Capabilities, Engine, EngineRead, Entry, EntryKind, FileFacts, ListCursor, Space, wire,
+};
 use crate::error::ShareError;
 use crate::path::SharePath;
 use crate::place::{self, Placement, Prefer};
+use crate::remove;
 use crate::target::{Credentials, ShareTarget};
 use crate::upload::{Checkpoint, Upload, UploadOptions, Verify};
 use crate::work::{WorkHandle, WorkOpen};
@@ -89,6 +92,7 @@ impl Share {
         self.engine.free_space().await
     }
 
+    /// The entry itself: a link answers as a link, not as what it leads to.
     /// The root has no name, so it answers `NameInvalid`.
     ///
     /// cancel: safe.
@@ -163,6 +167,24 @@ impl Share {
         self.engine.remove_empty_dir(path).await
     }
 
+    /// Removes the folder with everything in it, read-only entries too. A link
+    /// is removed as an entry, and what it leads to is left alone; that also
+    /// holds when `path` is a link itself. `NotFound` when nothing is there,
+    /// `NotADirectory` when it is a file.
+    ///
+    /// It works through the listing a page at a time, so a folder of any size
+    /// or depth takes a bounded amount of memory. What someone else removes
+    /// meanwhile is fine. The first failure ends it, and what was removed by
+    /// then stays removed.
+    ///
+    /// The read-only attribute belongs to the file and not to its name, so a
+    /// read-only file loses it under its other names too.
+    ///
+    /// cancel: safe. What was removed by then stays removed.
+    pub async fn remove_dir_all(&self, path: &SharePath) -> Result<(), ShareError> {
+        remove::remove_dir_all(self.engine.as_ref(), path).await
+    }
+
     /// Renames a file or a folder. `AlreadyExists` when anything has the new
     /// name.
     ///
@@ -183,11 +205,19 @@ impl Share {
         self.engine.rename_replace(from, to).await
     }
 
+    /// Puts the read-only attribute on a file or folder, or takes it off,
+    /// leaving the others. Fine when it is that way already.
+    ///
+    /// cancel: safe.
+    pub async fn set_read_only(&self, path: &SharePath, read_only: bool) -> Result<(), ShareError> {
+        self.engine.set_read_only(path, read_only).await
+    }
+
     /// Takes the read-only attribute off, leaving the others.
     ///
     /// cancel: safe.
     pub async fn clear_read_only(&self, path: &SharePath) -> Result<(), ShareError> {
-        self.engine.clear_read_only(path).await
+        self.set_read_only(path, false).await
     }
 
     /// Gives the file a second name. Never overwrites `to`.
@@ -198,7 +228,8 @@ impl Share {
     }
 
     /// Copies a file on the server and returns its length. Never overwrites
-    /// `to`.
+    /// `to`. `IsALink` when either name is a link's, and nothing is copied or
+    /// created then.
     ///
     /// cancel: safe. The copy still runs to its end on the server.
     pub async fn server_copy(&self, from: &SharePath, to: &SharePath) -> Result<u64, ShareError> {
@@ -207,7 +238,8 @@ impl Share {
 
     /// Puts a file under a new name the preferred way. Never overwrites `to`.
     /// Only a link falls back, to a server copy, and only when the server has
-    /// no hard links.
+    /// no hard links. A copy is refused for links as
+    /// [`server_copy`](Self::server_copy) says.
     ///
     /// cancel: safe.
     pub async fn place(
@@ -237,7 +269,8 @@ impl Share {
             .await
     }
 
-    /// Opens a file for reading ranges of it.
+    /// Opens a file for reading ranges of it. `IsALink` when the name is a
+    /// link's.
     ///
     /// cancel: safe.
     pub async fn open_read(&self, path: &SharePath) -> Result<ReadHandle, ShareError> {
@@ -248,11 +281,15 @@ impl Share {
         })
     }
 
-    /// Opens a file for reading and writing at any position. What it holds is
-    /// never cut here. `InUse` when something else has it open for writing.
+    /// Opens a file for reading and writing at any position. Only
+    /// [`WorkOpen::Replace`] cuts what it holds. `InUse` when something else
+    /// has it open for writing. `IsALink` when the name is a link's, and
+    /// nothing is created, cut or written then.
     ///
-    /// While it is open, others may read the file but not write, rename or
-    /// remove it.
+    /// While it is open, others may read, rename and remove the file but not
+    /// write it. The handle stays with the file. A server may keep a removed
+    /// file's name until the handle is closed; until then the name answers
+    /// `InUse`.
     ///
     /// cancel: safe. A file it created stays, empty.
     pub async fn open_work(
@@ -263,7 +300,8 @@ impl Share {
         Ok(WorkHandle::new(self.engine.open_work(path, mode).await?))
     }
 
-    /// The whole file, or `TooLarge` when it is over `cap` bytes.
+    /// The whole file, or `TooLarge` when it is over `cap` bytes. `IsALink`
+    /// when the name is a link's.
     ///
     /// cancel: safe.
     pub async fn read_small(&self, path: &SharePath, cap: u32) -> Result<Vec<u8>, ShareError> {
@@ -279,8 +317,8 @@ impl Share {
     }
 
     /// Writes a new file and flushes it on the server. `AlreadyExists` when
-    /// anything has the name. After any other failure the file is removed if
-    /// the connection still allows it.
+    /// anything has the name, and `IsALink` when that is a link. After any
+    /// other failure the file is removed if the connection still allows it.
     ///
     /// cancel: safe. Part of the file may stay.
     pub async fn write_small(&self, path: &SharePath, bytes: &[u8]) -> Result<(), ShareError> {
@@ -343,7 +381,8 @@ impl Share {
 
     /// Carries on an upload from a checkpoint, once the temporary file is
     /// proven to be the one the checkpoint names. The next byte to write is
-    /// the one at `checkpoint.offset`.
+    /// the one at `checkpoint.offset`. `IsALink` when a link has the temporary
+    /// file's name.
     ///
     /// With [`Verify::ReadBack`] this first reads the file up to that offset.
     /// `InUse` means the server still holds the lost connection's open file.
@@ -386,7 +425,8 @@ impl Listing {
     }
 }
 
-/// One open file on the server.
+/// One open file on the server. Others may rename or remove the file
+/// meanwhile, and the handle stays with it.
 pub struct ReadHandle {
     file: Mutex<Box<dyn EngineRead>>,
     size: u64,
@@ -405,6 +445,17 @@ impl ReadHandle {
     /// cancel: safe.
     pub async fn read_at(&self, offset: u64, len: u32) -> Result<Vec<u8>, ShareError> {
         self.file.lock().await.read_at(offset, len).await
+    }
+
+    /// What the server says about the file now, whatever its name is by now.
+    /// Takes its turn with the reads.
+    ///
+    /// One round trip. The first call that needs a file's identity on a
+    /// connection takes one more, to ask which volume the share is.
+    ///
+    /// cancel: safe.
+    pub async fn facts(&self) -> Result<FileFacts, ShareError> {
+        self.file.lock().await.facts().await
     }
 
     /// Closes the file and waits for the server's answer. Dropping the handle

@@ -9,7 +9,7 @@ use async_trait::async_trait;
 
 use super::{
     Capabilities, Dialect, Engine, EngineRead, EngineWork, EngineWrite, Entry, EntryKind,
-    FileIdentity, ListCursor, ListSource, Space, SparseFiles,
+    FileFacts, FileIdentity, ListCursor, ListSource, Space, SparseFiles,
 };
 use crate::error::{ResumeRefusal, ShareError};
 use crate::path::{NameRefused, ShareName, SharePath};
@@ -29,9 +29,12 @@ const CLOCK_START: Duration = Duration::from_secs(1_600_000_000);
 /// A share held in memory, with names matched as SMB servers match them: any case finds a file,
 /// and the case it was given is kept.
 ///
-/// A file being written is open to nobody else, as on a real share: reading, renaming, linking,
+/// A file being uploaded is open to nobody else, as on a real share: reading, renaming, linking,
 /// copying, removing or resuming it answers `InUse` until the writer is finished or dropped. A
-/// work file can also be read and copied while it is open.
+/// work file is only kept from other writers.
+///
+/// Unlike some servers, it frees the name of a removed file at once, also while the file is open.
+/// A sparse file takes as much room as any other.
 ///
 /// Every knob acts at an exact point, never after a time.
 pub struct MemoryShare {
@@ -44,6 +47,7 @@ impl MemoryShare {
         let root = Node {
             links: 1,
             open: 0,
+            created: UNIX_EPOCH + CLOCK_START,
             modified: UNIX_EPOCH + CLOCK_START,
             read_only: false,
             body: Body::Dir(BTreeMap::new()),
@@ -59,9 +63,12 @@ impl MemoryShare {
                 last_connection: 0,
                 links: true,
                 copies: true,
+                sparse: true,
+                reserves: true,
                 fail_next_write: None,
                 short_next_write: None,
                 fail_next_flush: None,
+                fail_next_reserve: None,
                 drop_plan: None,
                 flip_at: None,
             })),
@@ -98,6 +105,11 @@ impl MemoryShare {
         lock(&self.state).fail_next_flush = Some(error);
     }
 
+    /// The next [`reserve`](crate::WorkHandle::reserve) changes nothing and answers `error`.
+    pub fn fail_next_reserve(&self, error: ShareError) {
+        lock(&self.state).fail_next_reserve = Some(error);
+    }
+
     /// Drops the connection whose write brings the bytes stored from now on to `bytes`. With 0 the
     /// next write drops it and stores nothing.
     ///
@@ -121,6 +133,32 @@ impl MemoryShare {
     /// Whether the share copies files itself. On at first.
     pub fn set_copy_supported(&self, supported: bool) {
         lock(&self.state).copies = supported;
+    }
+
+    /// Whether the share has sparse files, which its capabilities say too. On at first.
+    pub fn set_sparse_supported(&self, supported: bool) {
+        lock(&self.state).sparse = supported;
+    }
+
+    /// Whether the share sets room aside for a file. On at first.
+    pub fn set_reserve_supported(&self, supported: bool) {
+        lock(&self.state).reserves = supported;
+    }
+
+    /// Makes `path` a link to the file or folder at `target`, which no call of a share can.
+    /// `false` when the name is taken, or nothing is at `target`.
+    ///
+    /// Listing the link, or a path through it, leads to the target. Renaming, removing and
+    /// `stat` are about the link itself, and opening it or copying it is `IsALink`.
+    pub fn add_link(&self, path: &SharePath, target: &SharePath) -> bool {
+        let mut state = lock(&self.state);
+        let Ok(target) = state.find(target) else {
+            return false;
+        };
+        let Ok(slot) = state.vacant(path) else {
+            return false;
+        };
+        state.create(slot, Body::Link(target)).is_ok()
     }
 
     /// Gives the file or folder the read-only attribute: it can be renamed, but not removed or
@@ -165,6 +203,11 @@ impl MemoryShare {
         lock(&self.state).file_at(path).map(|file| file.durable)
     }
 
+    /// Whether the file was marked sparse. `None` when no file is there.
+    pub fn is_sparse(&self, path: &SharePath) -> Option<bool> {
+        lock(&self.state).file_at(path).map(|file| file.sparse)
+    }
+
     /// How many names the file has. `None` when no file is there.
     pub fn link_count(&self, path: &SharePath) -> Option<u64> {
         let state = lock(&self.state);
@@ -179,7 +222,7 @@ impl MemoryShare {
         let id = state.find(dir).ok()?;
         match &state.nodes.get(&id)?.body {
             Body::Dir(children) => Some(children.values().map(|c| c.name.clone()).collect()),
-            Body::File(_) => None,
+            Body::File(_) | Body::Link(_) => None,
         }
     }
 }
@@ -225,6 +268,7 @@ struct FileBody {
     bytes: Vec<u8>,
     /// How much from the start was flushed.
     durable: u64,
+    sparse: bool,
     /// Who is writing it, until the handle is closed.
     writer: Option<Writer>,
 }
@@ -250,6 +294,15 @@ impl Writer {
 }
 
 impl FileBody {
+    fn empty() -> Self {
+        Self {
+            bytes: Vec::new(),
+            durable: 0,
+            sparse: false,
+            writer: None,
+        }
+    }
+
     fn is_written_by(&self, connection: u64) -> bool {
         self.writer
             .as_ref()
@@ -261,12 +314,15 @@ enum Body {
     /// Children by folded name.
     Dir(BTreeMap<String, Child>),
     File(FileBody),
+    /// Leads to this node, for as long as it is there.
+    Link(u64),
 }
 
 struct Node {
     links: u64,
     /// Open handles. A file with no names left lives until the last one closes.
     open: u64,
+    created: SystemTime,
     modified: SystemTime,
     read_only: bool,
     body: Body,
@@ -289,9 +345,12 @@ struct State {
     last_connection: u64,
     links: bool,
     copies: bool,
+    sparse: bool,
+    reserves: bool,
     fail_next_write: Option<ShareError>,
     short_next_write: Option<u32>,
     fail_next_flush: Option<ShareError>,
+    fail_next_reserve: Option<ShareError>,
     drop_plan: Option<DropPlan>,
     flip_at: Option<u64>,
 }
@@ -310,10 +369,30 @@ impl State {
         self.nodes.get_mut(&id).ok_or(ShareError::NotFound)
     }
 
+    /// Where a link leads in the end, or the node itself. A link leads only to what was there
+    /// before it, so there is no way round in a circle.
+    fn resolve(&self, id: u64) -> Result<u64, ShareError> {
+        let mut at = id;
+        loop {
+            match self.node(at)?.body {
+                Body::Link(target) => at = target,
+                Body::Dir(_) | Body::File(_) => return Ok(at),
+            }
+        }
+    }
+
+    fn not_a_link(&self, id: u64) -> Result<u64, ShareError> {
+        match self.node(id)?.body {
+            Body::Link(_) => Err(ShareError::IsALink),
+            Body::Dir(_) | Body::File(_) => Ok(id),
+        }
+    }
+
     fn file(&self, id: u64) -> Result<&FileBody, ShareError> {
-        match &self.node(id)?.body {
+        match &self.node(self.resolve(id)?)?.body {
             Body::File(file) => Ok(file),
             Body::Dir(_) => Err(ShareError::IsADirectory),
+            Body::Link(_) => Err(ShareError::NotFound),
         }
     }
 
@@ -335,10 +414,20 @@ impl State {
         }
     }
 
+    /// Whether the file or link may get another name or lose one, whoever has it open.
+    fn nameable(&self, id: u64) -> Result<(), ShareError> {
+        match &self.node(id)?.body {
+            Body::Link(_) => Ok(()),
+            Body::File(_) | Body::Dir(_) => self.readable_file(id).map(|_| ()),
+        }
+    }
+
     fn file_mut(&mut self, id: u64) -> Result<&mut FileBody, ShareError> {
+        let id = self.resolve(id)?;
         match &mut self.node_mut(id)?.body {
             Body::File(file) => Ok(file),
             Body::Dir(_) => Err(ShareError::IsADirectory),
+            Body::Link(_) => Err(ShareError::NotFound),
         }
     }
 
@@ -349,16 +438,17 @@ impl State {
     /// The children of a folder. A file used as a folder on the way to a name is `NotFound`, as
     /// servers answer it.
     fn children(&self, id: u64) -> Result<&BTreeMap<String, Child>, ShareError> {
-        match &self.node(id)?.body {
+        match &self.node(self.resolve(id)?)?.body {
             Body::Dir(children) => Ok(children),
-            Body::File(_) => Err(ShareError::NotFound),
+            Body::File(_) | Body::Link(_) => Err(ShareError::NotFound),
         }
     }
 
     fn children_mut(&mut self, id: u64) -> Result<&mut BTreeMap<String, Child>, ShareError> {
+        let id = self.resolve(id)?;
         match &mut self.node_mut(id)?.body {
             Body::Dir(children) => Ok(children),
-            Body::File(_) => Err(ShareError::NotFound),
+            Body::File(_) | Body::Link(_) => Err(ShareError::NotFound),
         }
     }
 
@@ -412,6 +502,16 @@ impl State {
         }
     }
 
+    /// The same, and `IsALink` when a link has it.
+    fn vacant_of_links(&self, path: &SharePath) -> Result<Slot, ShareError> {
+        let slot = self.slot(path, ShareError::AlreadyExists)?;
+        if let Some(id) = self.at(&slot)? {
+            self.not_a_link(id)?;
+            return Err(ShareError::AlreadyExists);
+        }
+        Ok(slot)
+    }
+
     fn insert(&mut self, slot: Slot, node: u64) -> Result<(), ShareError> {
         self.children_mut(slot.dir)?.insert(
             slot.key,
@@ -424,7 +524,7 @@ impl State {
     }
 
     fn create(&mut self, slot: Slot, body: Body) -> Result<u64, ShareError> {
-        let modified = self.now();
+        let now = self.now();
         self.last_node += 1;
         let id = self.last_node;
         self.nodes.insert(
@@ -432,7 +532,8 @@ impl State {
             Node {
                 links: 1,
                 open: 0,
-                modified,
+                created: now,
+                modified: now,
                 read_only: false,
                 body,
             },
@@ -474,17 +575,35 @@ impl State {
         }
     }
 
+    /// As a listing says it, which leaves the time of the last read out.
     fn entry(&self, name: ShareName, id: u64) -> Result<Entry, ShareError> {
         let node = self.node(id)?;
         let (kind, size) = match &node.body {
             Body::Dir(_) => (EntryKind::Dir, 0),
             Body::File(file) => (EntryKind::File, len_of(&file.bytes)),
+            Body::Link(_) => (EntryKind::Link, 0),
         };
         Ok(Entry {
             name,
             kind,
             size,
             modified: node.modified,
+            accessed: None,
+            created: Some(node.created),
+            read_only: node.read_only,
+            identity: Some(identity(id)),
+        })
+    }
+
+    /// Reads are not kept track of, so the last one is when the file was made.
+    fn facts(&self, id: u64) -> Result<FileFacts, ShareError> {
+        let node = self.node(id)?;
+        Ok(FileFacts {
+            size: len_of(&self.file(id)?.bytes),
+            modified: node.modified,
+            accessed: Some(node.created),
+            created: Some(node.created),
+            read_only: node.read_only,
             identity: Some(identity(id)),
         })
     }
@@ -503,13 +622,15 @@ impl State {
             Body::Dir(_) => {
                 // Moving a folder into itself needs it closed and open at once.
                 let above = to.components().split_last().map_or(&[][..], |(_, up)| up);
-                if self.walk(above)?.contains(&id) {
+                if self
+                    .walk(above)?
+                    .iter()
+                    .any(|&at| self.resolve(at) == Ok(id))
+                {
                     return Err(ShareError::InUse);
                 }
             }
-            Body::File(_) => {
-                self.idle_file(id)?;
-            }
+            Body::File(_) | Body::Link(_) => self.nameable(id)?,
         }
         let target = self.slot(
             to,
@@ -525,7 +646,7 @@ impl State {
             if !replace {
                 return Err(ShareError::AlreadyExists);
             }
-            self.idle_file(taken)?;
+            self.nameable(taken)?;
             if self.node(taken)?.read_only {
                 return Err(ShareError::ReadOnly);
             }
@@ -700,7 +821,11 @@ impl Engine for MemoryEngine {
             encrypted: false,
             max_write: MAX_TRANSFER,
             max_read: MAX_TRANSFER,
-            sparse_files: SparseFiles::Unsupported,
+            sparse_files: if lock(&self.0.state).sparse {
+                SparseFiles::Supported
+            } else {
+                SparseFiles::Unsupported
+            },
         }
     }
 
@@ -717,15 +842,19 @@ impl Engine for MemoryEngine {
         let name = path
             .file_name()
             .ok_or(ShareError::NameInvalid(NameRefused::Empty))?;
-        state.entry(name.clone(), state.find(path)?)
+        let entry = state.entry(name.clone(), state.find(path)?)?;
+        Ok(Entry {
+            accessed: entry.created,
+            ..entry
+        })
     }
 
     async fn list_start(&self, dir: &SharePath) -> Result<ListCursor, ShareError> {
         let mut state = self.0.state()?;
-        let id = state.find(dir)?;
+        let id = state.resolve(state.find(dir)?)?;
         match &state.node(id)?.body {
             Body::Dir(_) => {}
-            Body::File(_) => return Err(ShareError::NotADirectory),
+            Body::File(_) | Body::Link(_) => return Err(ShareError::NotADirectory),
         }
         Ok(ListCursor(Box::new(MemoryListing {
             dir: self.0.hold(&mut state, id)?,
@@ -748,11 +877,15 @@ impl Engine for MemoryEngine {
         let mut state = self.0.state()?;
         let slot = state.slot(path, ShareError::IsADirectory)?;
         let id = state.at(&slot)?.ok_or(ShareError::NotFound)?;
-        state.idle_file(id)?;
+        state.nameable(id)?;
         if state.node(id)?.read_only {
             return Err(ShareError::ReadOnly);
         }
         state.unlink(&slot)
+    }
+
+    async fn remove_link(&self, path: &SharePath) -> Result<(), ShareError> {
+        self.remove_file(path).await
     }
 
     async fn remove_empty_dir(&self, path: &SharePath) -> Result<(), ShareError> {
@@ -761,7 +894,7 @@ impl Engine for MemoryEngine {
         let id = state.at(&slot)?.ok_or(ShareError::NotFound)?;
         let node = state.node(id)?;
         match &node.body {
-            Body::File(_) => return Err(ShareError::NotADirectory),
+            Body::File(_) | Body::Link(_) => return Err(ShareError::NotADirectory),
             Body::Dir(children) if !children.is_empty() => {
                 return Err(ShareError::DirectoryNotEmpty);
             }
@@ -784,7 +917,7 @@ impl Engine for MemoryEngine {
     async fn hard_link(&self, from: &SharePath, to: &SharePath) -> Result<(), ShareError> {
         let mut state = self.0.state()?;
         let id = state.find(from)?;
-        state.idle_file(id)?;
+        state.nameable(id)?;
         if !state.links {
             return Err(ShareError::LinksUnsupported);
         }
@@ -796,9 +929,9 @@ impl Engine for MemoryEngine {
 
     async fn server_copy(&self, from: &SharePath, to: &SharePath) -> Result<u64, ShareError> {
         let mut state = self.0.state()?;
-        let id = state.find(from)?;
+        let id = state.not_a_link(state.find(from)?)?;
         state.file(id)?;
-        let slot = state.vacant(to)?;
+        let slot = state.vacant_of_links(to)?;
         let bytes = state.readable_file(id)?.bytes.clone();
         if !state.copies {
             return Err(ShareError::CopyUnsupported);
@@ -812,7 +945,7 @@ impl Engine for MemoryEngine {
             Body::File(FileBody {
                 bytes,
                 durable: size,
-                writer: None,
+                ..FileBody::empty()
             }),
         )?;
         state.free -= size;
@@ -826,16 +959,16 @@ impl Engine for MemoryEngine {
         Ok(())
     }
 
-    async fn clear_read_only(&self, path: &SharePath) -> Result<(), ShareError> {
+    async fn set_read_only(&self, path: &SharePath, read_only: bool) -> Result<(), ShareError> {
         let mut state = self.0.state()?;
         let id = state.find(path)?;
-        state.node_mut(id)?.read_only = false;
+        state.node_mut(id)?.read_only = read_only;
         Ok(())
     }
 
     async fn open_read(&self, path: &SharePath) -> Result<Box<dyn EngineRead>, ShareError> {
         let mut state = self.0.state()?;
-        let id = state.find(path)?;
+        let id = state.not_a_link(state.find(path)?)?;
         let size = len_of(&state.readable_file(id)?.bytes);
         Ok(Box::new(MemoryRead {
             file: self.0.hold(&mut state, id)?,
@@ -845,15 +978,14 @@ impl Engine for MemoryEngine {
 
     async fn create_exclusive(&self, path: &SharePath) -> Result<Box<dyn EngineWrite>, ShareError> {
         let mut state = self.0.state()?;
-        let slot = state.vacant(path)?;
+        let slot = state.vacant_of_links(path)?;
         let id = state.create(
             slot,
             Body::File(FileBody {
-                bytes: Vec::new(),
-                durable: 0,
                 writer: Some(Writer::Upload {
                     connection: self.0.connection,
                 }),
+                ..FileBody::empty()
             }),
         )?;
         Ok(Box::new(MemoryWrite {
@@ -875,7 +1007,7 @@ impl Engine for MemoryEngine {
             Err(ShareError::NotFound) => {
                 return Err(ShareError::ResumeRefused(ResumeRefusal::Missing));
             }
-            found => found?,
+            found => state.not_a_link(found?)?,
         };
         if identity(id) != expected {
             return Err(ShareError::ResumeRefused(ResumeRefusal::Replaced));
@@ -912,26 +1044,35 @@ impl Engine for MemoryEngine {
             path,
             match mode {
                 WorkOpen::CreateNew => ShareError::AlreadyExists,
-                WorkOpen::Existing | WorkOpen::CreateOrOpen => ShareError::IsADirectory,
+                WorkOpen::Existing | WorkOpen::CreateOrOpen | WorkOpen::Replace => {
+                    ShareError::IsADirectory
+                }
             },
         )?;
-        let id = match (state.at(&slot)?, mode) {
+        let there = match state.at(&slot)? {
+            Some(id) => Some(state.not_a_link(id)?),
+            None => None,
+        };
+        let id = match (there, mode) {
             (Some(_), WorkOpen::CreateNew) => return Err(ShareError::AlreadyExists),
             (None, WorkOpen::Existing) => return Err(ShareError::NotFound),
-            (Some(id), WorkOpen::Existing | WorkOpen::CreateOrOpen) => id,
-            (None, WorkOpen::CreateNew | WorkOpen::CreateOrOpen) => state.create(
-                slot,
-                Body::File(FileBody {
-                    bytes: Vec::new(),
-                    durable: 0,
-                    writer: None,
-                }),
-            )?,
+            (Some(id), WorkOpen::Existing | WorkOpen::CreateOrOpen | WorkOpen::Replace) => id,
+            (None, WorkOpen::CreateNew | WorkOpen::CreateOrOpen | WorkOpen::Replace) => {
+                state.create(slot, Body::File(FileBody::empty()))?
+            }
         };
-        let flushed = state.idle_file(id)?.bytes.clone();
+        state.idle_file(id)?;
         if state.node(id)?.read_only {
             return Err(ShareError::AccessDenied);
         }
+        match mode {
+            WorkOpen::Replace if !state.file(id)?.bytes.is_empty() => state.set_len(id, 0)?,
+            WorkOpen::Replace
+            | WorkOpen::CreateNew
+            | WorkOpen::Existing
+            | WorkOpen::CreateOrOpen => {}
+        }
+        let flushed = state.file(id)?.bytes.clone();
         state.file_mut(id)?.writer = Some(Writer::Work {
             connection: self.0.connection,
             flushed,
@@ -992,6 +1133,10 @@ impl EngineRead for MemoryRead {
 
     async fn read_at(&mut self, offset: u64, len: u32) -> Result<Vec<u8>, ShareError> {
         self.file.link.state()?.read(self.file.node, offset, len)
+    }
+
+    async fn facts(&mut self) -> Result<FileFacts, ShareError> {
+        self.file.link.state()?.facts(self.file.node)
     }
 
     async fn close(self: Box<Self>) {}
@@ -1128,6 +1273,39 @@ impl EngineWork for MemoryWork {
 
     async fn len(&self) -> Result<u64, ShareError> {
         Ok(len_of(&self.file.link.state()?.file(self.file.node)?.bytes))
+    }
+
+    async fn facts(&self) -> Result<FileFacts, ShareError> {
+        self.file.link.state()?.facts(self.file.node)
+    }
+
+    async fn mark_sparse(&self) -> Result<(), ShareError> {
+        let mut state = self.file.link.state()?;
+        if !state.sparse {
+            return Err(ShareError::SparseUnsupported);
+        }
+        state.file_mut(self.file.node)?.sparse = true;
+        Ok(())
+    }
+
+    async fn set_read_only(&self, read_only: bool) -> Result<(), ShareError> {
+        let mut state = self.file.link.state()?;
+        state.node_mut(self.file.node)?.read_only = read_only;
+        Ok(())
+    }
+
+    async fn reserve(&self, len: u64) -> Result<(), ShareError> {
+        let mut state = self.file.link.state()?;
+        if let Some(error) = state.fail_next_reserve.take() {
+            return Err(error);
+        }
+        if !state.reserves {
+            return Err(ShareError::ReserveUnsupported);
+        }
+        if len > len_of(&state.file(self.file.node)?.bytes) {
+            state.set_len(self.file.node, len)?;
+        }
+        Ok(())
     }
 
     async fn flush(&self) -> Result<(), ShareError> {

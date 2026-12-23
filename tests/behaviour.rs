@@ -9,8 +9,8 @@ use scenarios::{
     read_all, read_work, resume_and_finish, upload_to_checkpoint, work,
 };
 use smb_share::{
-    Checkpoint, Command, MemoryShare, Placement, Prefer, Share, ShareError, SharePath,
-    VerifyFailure, WorkOpen,
+    Checkpoint, Command, EntryKind, MemoryShare, Placement, Prefer, Share, ShareError, SharePath,
+    SparseFiles, VerifyFailure, WorkOpen,
 };
 
 const ROOM: u64 = 64 * 1024 * 1024;
@@ -65,6 +65,14 @@ scenarios! {
     a_work_file_is_written_in_any_order(300_000);
     a_work_file_grows_and_shrinks;
     a_work_file_is_opened_the_way_it_was_asked;
+    an_open_file_says_what_it_is;
+    a_file_moves_under_its_open_handles;
+    a_file_is_removed_under_its_open_handles;
+    a_folder_goes_with_everything_in_it;
+    the_read_only_attribute_is_set_and_cleared;
+    an_open_file_is_marked_read_only;
+    room_is_set_aside_for_a_work_file;
+    a_work_file_is_marked_sparse;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -100,6 +108,10 @@ async fn a_lost_connection_takes_what_a_work_file_did_not_flush() {
     assert_eq!(file.read_at(0, &mut [0]).await, Err(lost.clone()));
     assert_eq!(file.set_len(0).await, Err(lost.clone()));
     assert_eq!(file.len().await, Err(lost.clone()));
+    assert_eq!(file.facts().await, Err(lost.clone()));
+    assert_eq!(file.mark_sparse().await, Err(lost.clone()));
+    assert_eq!(file.set_read_only(true).await, Err(lost.clone()));
+    assert_eq!(file.reserve(1).await, Err(lost.clone()));
     assert_eq!(file.flush().await, Err(lost.clone()));
     assert_eq!(file.close().await, Err(lost));
 
@@ -142,6 +154,199 @@ async fn a_work_file_passes_on_what_the_server_said() {
         share.open_work(&name, WorkOpen::Existing).await.err(),
         Some(ShareError::AccessDenied)
     );
+}
+
+#[tokio::test]
+async fn a_share_without_sparse_files_or_reservations_says_so() {
+    let (memory, share, dir) = fresh().await;
+    let name = at(&dir, "work");
+    let file = work(&share, &name, WorkOpen::CreateNew).await;
+    file.write_at(0, b"bytes").await.expect("write");
+
+    assert_eq!(memory.is_sparse(&name), Some(false));
+    memory.set_sparse_supported(false);
+    assert_eq!(share.capabilities().sparse_files, SparseFiles::Unsupported);
+    assert_eq!(file.mark_sparse().await, Err(ShareError::SparseUnsupported));
+    assert_eq!(memory.is_sparse(&name), Some(false));
+    memory.set_sparse_supported(true);
+    assert_eq!(share.capabilities().sparse_files, SparseFiles::Supported);
+    file.mark_sparse().await.expect("mark");
+    assert_eq!(memory.is_sparse(&name), Some(true));
+
+    memory.set_reserve_supported(false);
+    assert_eq!(file.reserve(10).await, Err(ShareError::ReserveUnsupported));
+    memory.set_reserve_supported(true);
+    memory.fail_next_reserve(ShareError::QuotaExceeded);
+    assert_eq!(file.reserve(10).await, Err(ShareError::QuotaExceeded));
+    assert_eq!(file.reserve(ROOM + 1).await, Err(ShareError::NoRoom));
+    assert_eq!(file.len().await, Ok(5));
+    file.reserve(ROOM).await.expect("reserve");
+    let space = share.free_space().await.expect("space");
+    assert_eq!(space.free_bytes, 0);
+    file.close().await.expect("close");
+
+    // An emptied file keeps its mark, and gives its room back.
+    drop(work(&share, &name, WorkOpen::Replace).await);
+    assert_eq!(memory.is_sparse(&name), Some(true));
+    let space = share.free_space().await.expect("space");
+    assert_eq!(space.free_bytes, ROOM);
+}
+
+#[tokio::test]
+async fn a_name_is_free_as_soon_as_an_open_file_loses_it() {
+    let (memory, share, dir) = fresh().await;
+    let (name, new) = (at(&dir, "work"), at(&dir, "new"));
+    let file = work(&share, &name, WorkOpen::CreateNew).await;
+    file.write_at(0, b"old").await.expect("write");
+    share.write_small(&new, b"new").await.expect("write");
+    share.rename_replace(&new, &name).await.expect("rename");
+    file.write_at(3, b"er").await.expect("write");
+    assert_eq!(read_work(&file, 0, 10).await, b"older");
+    assert_eq!(memory.file_bytes(&name).as_deref(), Some(&b"new"[..]));
+    share.remove_file(&name).await.expect("remove");
+    share.write_small(&name, b"third").await.expect("write");
+    file.close().await.expect("close");
+    assert_eq!(read_all(&share, &name).await, b"third");
+}
+
+#[tokio::test]
+async fn a_link_is_removed_and_what_it_leads_to_stays() {
+    let (memory, share, dir) = fresh().await;
+    let (top, kept) = (at(&dir, "top"), at(&dir, "kept"));
+    share.create_dir(&top).await.expect("create");
+    share.create_dir(&kept).await.expect("create");
+    let file = at(&kept, "file");
+    share.write_small(&file, b"bytes").await.expect("write");
+    let (to_dir, to_file) = (at(&top, "to a folder"), at(&top, "to a file"));
+    assert!(memory.add_link(&to_dir, &kept));
+    assert!(memory.add_link(&to_file, &file));
+    assert!(!memory.add_link(&to_file, &file));
+    assert!(!memory.add_link(&at(&top, "x"), &at(&top, "nothing")));
+
+    // The entry itself is a link; what is opened is behind it.
+    for link in [&to_dir, &to_file] {
+        assert_eq!(share.stat(link).await.expect("stat").kind, EntryKind::Link);
+    }
+    assert_eq!(names(&share, &to_dir).await, ["file"]);
+    assert_eq!(read_all(&share, &at(&to_dir, "file")).await, b"bytes");
+
+    assert!(memory.set_read_only(&to_file));
+    share.remove_dir_all(&top).await.expect("remove");
+    assert_eq!(names(&share, &dir).await, ["kept"]);
+    assert_eq!(read_all(&share, &file).await, b"bytes");
+
+    // The folder asked for may be a link too.
+    assert!(memory.add_link(&top, &kept));
+    share.remove_dir_all(&top).await.expect("remove");
+    assert_eq!(names(&share, &dir).await, ["kept"]);
+    assert_eq!(names(&share, &kept).await, ["file"]);
+}
+
+#[tokio::test]
+async fn no_open_follows_a_link() {
+    let (memory, share, dir) = fresh().await;
+    let (file, folder) = (at(&dir, "file"), at(&dir, "folder"));
+    share.write_small(&file, b"bytes").await.expect("write");
+    share.create_dir(&folder).await.expect("create");
+    let (to_file, to_folder) = (at(&dir, "to a file"), at(&dir, "to a folder"));
+    assert!(memory.add_link(&to_file, &file));
+    assert!(memory.add_link(&to_folder, &folder));
+    let before = names(&share, &dir).await;
+
+    for link in [&to_file, &to_folder] {
+        let is_a_link = Some(ShareError::IsALink);
+        assert_eq!(share.open_read(link).await.err(), is_a_link);
+        assert_eq!(share.read_small(link, 100).await.err(), is_a_link);
+        assert_eq!(share.write_small(link, b"other").await.err(), is_a_link);
+        for mode in [
+            WorkOpen::CreateNew,
+            WorkOpen::Existing,
+            WorkOpen::CreateOrOpen,
+            WorkOpen::Replace,
+        ] {
+            let opened = share.open_work(link, mode).await;
+            assert_eq!(opened.err(), is_a_link, "{mode:?}");
+        }
+        assert_eq!(share.stat(link).await.expect("stat").kind, EntryKind::Link);
+    }
+    assert_eq!(memory.file_bytes(&file).as_deref(), Some(&b"bytes"[..]));
+    assert_eq!(share.stat(&file).await.expect("stat").size, 5);
+    assert_eq!(names(&share, &dir).await, before);
+    assert_eq!(names(&share, &folder).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn no_copy_follows_a_link() {
+    let (memory, share, dir) = fresh().await;
+    let (file, folder) = (at(&dir, "file"), at(&dir, "folder"));
+    share.write_small(&file, b"bytes").await.expect("write");
+    share.create_dir(&folder).await.expect("create");
+    let (to_file, to_folder) = (at(&dir, "to a file"), at(&dir, "to a folder"));
+    assert!(memory.add_link(&to_file, &file));
+    assert!(memory.add_link(&to_folder, &folder));
+    let (new, source) = (at(&dir, "new"), at(&dir, "source"));
+    share.write_small(&source, b"other").await.expect("write");
+    let before = names(&share, &dir).await;
+    let free = share.free_space().await.expect("space").free_bytes;
+
+    for link in [&to_file, &to_folder] {
+        for (from, to) in [(link, &new), (&source, link)] {
+            assert_eq!(share.server_copy(from, to).await, Err(ShareError::IsALink));
+            assert_eq!(
+                share.place(from, to, Prefer::Copy).await,
+                Err(ShareError::IsALink)
+            );
+        }
+        assert_eq!(share.stat(link).await.expect("stat").kind, EntryKind::Link);
+    }
+    assert_eq!(names(&share, &dir).await, before);
+    assert_eq!(names(&share, &folder).await, Vec::<String>::new());
+    assert_eq!(read_all(&share, &file).await, b"bytes");
+    let space = share.free_space().await.expect("space");
+    assert_eq!(space.free_bytes, free);
+}
+
+#[tokio::test]
+async fn an_upload_does_not_resume_through_a_link() {
+    for options in [PLAIN, READ_BACK] {
+        let (memory, share, dir) = fresh().await;
+        let dest = at(&dir, "file");
+        let bytes = pattern(200_000, 3);
+        let (upload, checkpoint) =
+            upload_to_checkpoint(&share, &dest, options, &bytes, 100_000).await;
+        drop(upload);
+        // The very file the checkpoint names, behind a link with its name.
+        let (temp, moved) = (at(&dir, checkpoint.temp.as_str()), at(&dir, "moved"));
+        share.rename_no_replace(&temp, &moved).await.expect("move");
+        assert!(memory.add_link(&temp, &moved));
+        let kept = memory.file_bytes(&moved);
+
+        let resumed = share.resume_upload(&dest, &checkpoint, options).await;
+        assert_eq!(resumed.err(), Some(ShareError::IsALink));
+        assert_eq!(memory.file_bytes(&moved), kept);
+        assert_eq!(share.stat(&dest).await, Err(ShareError::NotFound));
+    }
+}
+
+#[tokio::test]
+async fn what_was_removed_before_a_failure_stays_removed() {
+    let (_memory, share, dir) = fresh().await;
+    let top = at(&dir, "top");
+    share.create_dir(&top).await.expect("create");
+    for file in ["a", "z"] {
+        let file = at(&top, file);
+        share.write_small(&file, b"x").await.expect("write");
+    }
+    let held = at(&top, "m");
+    share.create_dir(&held).await.expect("create");
+    let upload = share.upload(&at(&held, "file"), PLAIN).await;
+    let upload = upload.expect("start");
+    assert_eq!(share.remove_dir_all(&top).await, Err(ShareError::InUse));
+    // It goes by name here.
+    assert_eq!(names(&share, &top).await, ["m", "z"]);
+    upload.abort().await;
+    share.remove_dir_all(&top).await.expect("remove");
+    assert_eq!(names(&share, &dir).await, Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -279,6 +484,7 @@ async fn a_lost_connection_ends_open_files_and_listings_too() {
         Err(ShareError::ConnectionLost)
     );
     assert_eq!(reader.read_at(0, 1).await, Err(ShareError::ConnectionLost));
+    assert_eq!(reader.facts().await, Err(ShareError::ConnectionLost));
     assert_eq!(
         listing.next_batch().await.err(),
         Some(ShareError::ConnectionLost)

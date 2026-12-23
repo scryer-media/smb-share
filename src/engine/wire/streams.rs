@@ -5,10 +5,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use smb2::pack::FileTime;
-use smb2::{DirectoryEntry, DirectoryReader, FileAttributes, FileReader, FileWriter};
+use smb2::{DirectoryEntry, DirectoryReader, FileAttributes, FileInfo, FileWriter};
 
 use super::WireEngine;
-use crate::engine::{EngineRead, EngineWrite, Entry, EntryKind, FileIdentity, ListSource};
+use super::work::{OpenFile, finished, fundable};
+use crate::engine::{
+    EngineRead, EngineWrite, Entry, EntryKind, FileFacts, FileIdentity, ListSource,
+};
 use crate::error::ShareError;
 use crate::path::{NamePolicy, NameRefused, ShareName};
 
@@ -17,53 +20,57 @@ const UNIX_EPOCH_STEPS: u64 = 116_444_736_000_000_000;
 const STEPS_PER_SECOND: u64 = 10_000_000;
 
 pub(super) struct WireRead {
-    pub(super) engine: WireEngine,
-    pub(super) file: FileReader,
+    pub(super) file: OpenFile,
+    /// The file's length when it was opened.
+    pub(super) size: u64,
 }
 
 #[async_trait]
 impl EngineRead for WireRead {
     fn size(&self) -> u64 {
-        self.file.size()
+        self.size
     }
 
     async fn read_at(&mut self, offset: u64, len: u32) -> Result<Vec<u8>, ShareError> {
-        self.engine.alive()?;
-        let step = self.engine.capabilities.max_read.max(1);
-        let mut bytes = self.piece(offset, len.min(step)).await?;
-        let mut last = len_of(&bytes);
-        // Past one read's worth only when that is what was asked for.
-        while last == step {
+        let engine = &self.file.engine;
+        engine.alive()?;
+        // Asking no further than the end saves the question that would only
+        // find it.
+        let left = u32::try_from(self.size.saturating_sub(offset)).unwrap_or(u32::MAX);
+        let len = len.min(left);
+        let step = fundable(engine.capabilities.max_read, engine.conn.credit_ceiling());
+        let mut bytes = Vec::new();
+        loop {
             let have = len_of(&bytes);
-            let left = len.saturating_sub(have);
-            if left == 0 {
-                break;
+            let asked = len.saturating_sub(have).min(step);
+            if asked == 0 {
+                return Ok(bytes);
             }
             let piece = self
-                .piece(offset.saturating_add(u64::from(have)), left.min(step))
+                .file
+                .read(offset.saturating_add(u64::from(have)), asked)
                 .await?;
-            last = len_of(&piece);
-            bytes.extend_from_slice(&piece);
+            let ended = len_of(&piece) < asked;
+            if bytes.is_empty() {
+                bytes = piece;
+            } else {
+                bytes.extend_from_slice(&piece);
+            }
+            // The file was cut since it was opened.
+            if ended {
+                return Ok(bytes);
+            }
         }
-        Ok(bytes)
+    }
+
+    async fn facts(&mut self) -> Result<FileFacts, ShareError> {
+        self.file.engine.alive()?;
+        self.file.facts().await
     }
 
     async fn close(self: Box<Self>) {
         // The file was only read; there is nothing a failed close could lose.
-        let _ = self.file.close().await;
-    }
-}
-
-impl WireRead {
-    async fn piece(&self, offset: u64, len: u32) -> Result<Vec<u8>, ShareError> {
-        let mut bytes = self
-            .file
-            .read_at(offset, u64::from(len))
-            .await
-            .map_err(|error| self.engine.cause(error))?;
-        // A server may answer with more than it was asked for.
-        bytes.truncate(usize::try_from(len).unwrap_or(usize::MAX));
-        Ok(bytes)
+        let _ = finished(tokio::spawn(async move { self.file.close().await })).await;
     }
 }
 
@@ -160,37 +167,44 @@ fn listed(name: ShareName, found: &DirectoryEntry, volume: Option<u64>) -> Entry
         (Some(volume), Some(file)) if file != 0 => Some(FileIdentity { volume, file }),
         _ => None,
     };
-    entry(
-        name,
-        kind(found.attributes, found.is_directory),
-        found.size,
-        found.modified,
-        identity,
-    )
-}
-
-/// A folder's size is whatever the server's disk says about its own records,
-/// so it is given as zero.
-pub(super) fn entry(
-    name: ShareName,
-    kind: EntryKind,
-    size: u64,
-    modified: FileTime,
-    identity: Option<FileIdentity>,
-) -> Entry {
+    let kind = kind(found.attributes, found.is_directory);
     Entry {
         name,
         kind,
-        size: match kind {
-            EntryKind::File | EntryKind::Link => size,
-            EntryKind::Dir => 0,
-        },
-        modified: system_time(modified),
+        size: size(kind, found.size),
+        modified: system_time(found.modified),
+        // The reply has it, and the library does not pass it on.
+        accessed: None,
+        created: known_time(found.created),
+        read_only: found.attributes.contains(FileAttributes::READONLY),
         identity,
     }
 }
 
-pub(super) fn kind(attributes: FileAttributes, is_directory: bool) -> EntryKind {
+pub(super) fn entry(name: ShareName, found: &FileInfo, identity: Option<FileIdentity>) -> Entry {
+    let kind = kind(found.attributes, found.is_directory);
+    Entry {
+        name,
+        kind,
+        size: size(kind, found.size),
+        modified: system_time(found.modified),
+        accessed: known_time(found.accessed),
+        created: known_time(found.created),
+        read_only: found.attributes.contains(FileAttributes::READONLY),
+        identity,
+    }
+}
+
+/// A folder's size is whatever the server's disk says about its own records,
+/// so it is given as zero.
+fn size(kind: EntryKind, size: u64) -> u64 {
+    match kind {
+        EntryKind::File | EntryKind::Link => size,
+        EntryKind::Dir => 0,
+    }
+}
+
+fn kind(attributes: FileAttributes, is_directory: bool) -> EntryKind {
     if attributes.contains(FileAttributes::REPARSE_POINT) {
         EntryKind::Link
     } else if is_directory {
@@ -207,7 +221,15 @@ pub(super) fn identity(found: smb2::FileIdentity) -> FileIdentity {
     }
 }
 
-fn system_time(FileTime(steps): FileTime) -> SystemTime {
+/// A server that does not keep a time sends zero.
+pub(super) fn known_time(time: FileTime) -> Option<SystemTime> {
+    match time {
+        FileTime(0) => None,
+        time => Some(system_time(time)),
+    }
+}
+
+pub(super) fn system_time(FileTime(steps): FileTime) -> SystemTime {
     let span = |steps: u64| {
         Duration::from_secs(steps / STEPS_PER_SECOND)
             + Duration::from_nanos((steps % STEPS_PER_SECOND) * 100)
@@ -248,6 +270,12 @@ mod tests {
         ] {
             assert_eq!(system_time(file_time(at)), at);
         }
+    }
+
+    #[test]
+    fn a_time_the_server_does_not_keep_is_none() {
+        assert_eq!(known_time(FileTime(0)), None);
+        assert_eq!(known_time(file_time(UNIX_EPOCH)), Some(UNIX_EPOCH));
     }
 
     #[test]

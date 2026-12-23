@@ -13,26 +13,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use smb2::client::connection::Frame;
 use smb2::client::stream::FileDownload;
-use smb2::msg::create::{
-    CreateDisposition, CreateRequest, CreateResponse, ImpersonationLevel, ShareAccess,
-};
+use smb2::msg::create::{CreateDisposition, CreateRequest, CreateResponse, ShareAccess};
 use smb2::msg::flush::FlushRequest;
+use smb2::msg::ioctl::{IoctlRequest, SMB2_0_IOCTL_IS_FSCTL};
 use smb2::msg::query_info::{InfoType, QueryInfoRequest, QueryInfoResponse};
 use smb2::msg::read::{ReadRequest, ReadResponse};
 use smb2::msg::set_info::SetInfoRequest;
 use smb2::msg::write::{WriteRequest, WriteResponse};
-use smb2::pack::{Pack, ReadCursor, Unpack};
+use smb2::pack::{FileTime, Pack, ReadCursor, Unpack};
 use smb2::types::flags::FileAccessMask;
 use smb2::types::status::NtStatus;
-use smb2::types::{Command, CreditCharge, FileId, OplockLevel};
+use smb2::types::{Command, CreditCharge, FileId};
 use smb2::{FileAttributes, UPLOAD_CHUNK_SIZE};
 use tokio::sync::{OwnedRwLockReadGuard, OwnedSemaphorePermit, RwLock};
 use tokio::task::JoinHandle;
 
-use super::ops::FILE_NON_DIRECTORY_FILE;
-use super::{WireEngine, convert};
-use crate::engine::EngineWork;
+use super::ops::with_read_only;
+use super::{WireEngine, convert, streams};
+use crate::engine::{EngineWork, FileFacts, FileIdentity, SparseFiles};
 use crate::error::ShareError;
+use crate::path::SharePath;
 use crate::work::WorkOpen;
 
 /// The bytes one credit pays for.
@@ -46,11 +46,21 @@ const PARTS: usize = 32;
 /// is asked to put them.
 const WRITE_DATA_OFFSET: u16 = 0x70;
 const READ_DATA_OFFSET: u8 = 0x50;
+/// FileAllocationInformation
+const ALLOCATION_INFORMATION: u8 = 19;
 /// FileEndOfFileInformation
 const END_OF_FILE_INFORMATION: u8 = 20;
 /// FileStandardInformation, and its length.
 const STANDARD_INFORMATION: u8 = 5;
 const STANDARD_INFORMATION_LEN: u32 = 24;
+/// FileBasicInformation, and its length: four times, then the attributes.
+const BASIC_INFORMATION: u8 = 4;
+const BASIC_INFORMATION_LEN: u32 = 40;
+/// FileAllInformation. It ends with the file's path, which may be cut short.
+const ALL_INFORMATION: u8 = 18;
+const ALL_INFORMATION_LEN: u32 = UNIT;
+/// FSCTL_SET_SPARSE
+const SET_SPARSE: u32 = 0x0009_00C4;
 
 /// Held shared by each call until its last request is answered, and alone by
 /// what must not overlap one.
@@ -63,8 +73,8 @@ pub(super) struct WireWork {
 
 /// The file on the server. Every task that sends a request for it holds one of
 /// these, so the last of them closes it.
-struct OpenFile {
-    engine: WireEngine,
+pub(super) struct OpenFile {
+    pub(super) engine: WireEngine,
     id: FileId,
     /// Set before the close is sent, which is sent once.
     closing: AtomicBool,
@@ -88,32 +98,22 @@ impl Drop for OpenFile {
 
 pub(super) async fn open(
     engine: WireEngine,
-    name: String,
+    path: &SharePath,
     mode: WorkOpen,
 ) -> Result<WireWork, ShareError> {
-    let request = CreateRequest {
-        requested_oplock_level: OplockLevel::None,
-        impersonation_level: ImpersonationLevel::Impersonation,
-        desired_access: FileAccessMask::new(
-            FileAccessMask::FILE_READ_DATA
-                | FileAccessMask::FILE_WRITE_DATA
-                | FileAccessMask::FILE_READ_ATTRIBUTES
-                | FileAccessMask::FILE_WRITE_ATTRIBUTES
-                | FileAccessMask::SYNCHRONIZE,
-        ),
-        file_attributes: FileAttributes::NORMAL,
-        share_access: ShareAccess(ShareAccess::FILE_SHARE_READ),
-        create_disposition: match mode {
-            WorkOpen::CreateNew => CreateDisposition::FileCreate,
-            WorkOpen::Existing => CreateDisposition::FileOpen,
-            WorkOpen::CreateOrOpen => CreateDisposition::FileOpenIf,
-        },
-        create_options: FILE_NON_DIRECTORY_FILE,
-        name,
-        create_contexts: Vec::new(),
+    let access = FileAccessMask::FILE_READ_DATA
+        | FileAccessMask::FILE_WRITE_DATA
+        | FileAccessMask::FILE_WRITE_ATTRIBUTES;
+    // One writer at a time, and nobody kept from moving the file.
+    let share = ShareAccess::FILE_SHARE_READ | ShareAccess::FILE_SHARE_DELETE;
+    let disposition = match mode {
+        WorkOpen::CreateNew => CreateDisposition::FileCreate,
+        WorkOpen::Existing => CreateDisposition::FileOpen,
+        // An open that replaces cuts before it says what it opened.
+        WorkOpen::CreateOrOpen | WorkOpen::Replace => CreateDisposition::FileOpenIf,
     };
-    let reply = engine.ask(Command::Create, &request, 1).await?;
-    let opened: CreateResponse = match engine.answer(Command::Create, &reply) {
+    let opened = engine.open_itself(path, access, share, disposition).await;
+    let (file, opened) = match opened {
         // A server names the folder that holds the name; to a caller making
         // a new file, the name is taken either way.
         Err(ShareError::IsADirectory) if mode == WorkOpen::CreateNew => {
@@ -121,12 +121,13 @@ pub(super) async fn open(
         }
         other => other?,
     };
+    match mode {
+        // Nobody else can have it open for writing, so it is still that long.
+        WorkOpen::Replace if opened.end_of_file > 0 => file.set_len(0).await?,
+        WorkOpen::Replace | WorkOpen::CreateNew | WorkOpen::Existing | WorkOpen::CreateOrOpen => {}
+    }
     Ok(WireWork {
-        file: Arc::new(OpenFile {
-            engine,
-            id: opened.file_id,
-            closing: AtomicBool::new(false),
-        }),
+        file: Arc::new(file),
         gate: Arc::new(RwLock::new(())),
     })
 }
@@ -181,7 +182,12 @@ impl WireEngine {
 /// How many bytes one request carries. As uploads do, no more than 512 KiB,
 /// and no more than half of what a server with a small window will ever fund.
 fn part_size(most: u32, ceiling: Option<u16>) -> u32 {
-    let most = most.clamp(1, UPLOAD_CHUNK_SIZE);
+    fundable(most.min(UPLOAD_CHUNK_SIZE), ceiling)
+}
+
+/// `most`, or half of what the server will ever fund when that is less.
+pub(super) fn fundable(most: u32, ceiling: Option<u16>) -> u32 {
+    let most = most.max(1);
     match ceiling {
         None => most,
         Some(ceiling) => most.min(u32::from((ceiling / 2).max(1)).saturating_mul(UNIT)),
@@ -204,11 +210,25 @@ fn cost(charge: u16, ceiling: Option<u16>) -> u32 {
 
 /// The value of a task that was not cancelled. Only a runtime that is shutting
 /// down ends one early.
-async fn finished<T>(task: JoinHandle<Result<T, ShareError>>) -> Result<T, ShareError> {
+pub(super) async fn finished<T>(task: JoinHandle<Result<T, ShareError>>) -> Result<T, ShareError> {
     task.await.unwrap_or(Err(ShareError::ConnectionLost))
 }
 
 impl OpenFile {
+    pub(super) async fn open(
+        engine: WireEngine,
+        request: &CreateRequest,
+    ) -> Result<(Self, CreateResponse), ShareError> {
+        let reply = engine.ask(Command::Create, request, 1).await?;
+        let opened: CreateResponse = engine.answer(Command::Create, &reply)?;
+        let file = Self {
+            engine,
+            id: opened.file_id,
+            closing: AtomicBool::new(false),
+        };
+        Ok((file, opened))
+    }
+
     async fn write(&self, offset: u64, data: Vec<u8>) -> Result<(), ShareError> {
         let sent = u32::try_from(data.len()).unwrap_or(u32::MAX);
         let request = WriteRequest {
@@ -235,7 +255,7 @@ impl OpenFile {
     }
 
     /// Up to `len` bytes; fewer only at the end of the file.
-    async fn read(&self, offset: u64, len: u32) -> Result<Vec<u8>, ShareError> {
+    pub(super) async fn read(&self, offset: u64, len: u32) -> Result<Vec<u8>, ShareError> {
         let mut bytes = Vec::new();
         loop {
             let have = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
@@ -275,19 +295,121 @@ impl OpenFile {
         }
     }
 
-    async fn set_len(&self, len: u64) -> Result<(), ShareError> {
+    pub(super) fn id(&self) -> FileId {
+        self.id
+    }
+
+    /// Sets one of the file's two sizes, and returns what the server said.
+    async fn set_size(&self, class: u8, size: u64) -> Result<NtStatus, ShareError> {
         let request = SetInfoRequest {
             info_type: InfoType::File,
-            file_info_class: END_OF_FILE_INFORMATION,
+            file_info_class: class,
             additional_information: 0,
             file_id: self.id,
-            buffer: len.to_le_bytes().to_vec(),
+            buffer: size.to_le_bytes().to_vec(),
+        };
+        let reply = self.engine.ask(Command::SetInfo, &request, 1).await?;
+        Ok(reply.header.status)
+    }
+
+    async fn attributes(&self) -> Result<FileAttributes, ShareError> {
+        let request = QueryInfoRequest {
+            info_type: InfoType::File,
+            file_info_class: BASIC_INFORMATION,
+            output_buffer_length: BASIC_INFORMATION_LEN,
+            additional_information: 0,
+            flags: 0,
+            file_id: self.id,
+            input_buffer: Vec::new(),
+        };
+        let reply = self.engine.ask(Command::QueryInfo, &request, 1).await?;
+        let found: QueryInfoResponse = self.engine.answer(Command::QueryInfo, &reply)?;
+        found
+            .output_buffer
+            .get(32..36)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(|bytes| FileAttributes(u32::from_le_bytes(bytes)))
+            .ok_or(ShareError::Malformed)
+    }
+
+    async fn set_read_only(&self, read_only: bool) -> Result<(), ShareError> {
+        let Some(wanted) = with_read_only(self.attributes().await?, read_only) else {
+            return Ok(());
+        };
+        // A time of zero stays as it is.
+        let mut buffer = vec![0; 32];
+        buffer.extend_from_slice(&wanted.0.to_le_bytes());
+        buffer.extend_from_slice(&[0; 4]);
+        let request = SetInfoRequest {
+            info_type: InfoType::File,
+            file_info_class: BASIC_INFORMATION,
+            additional_information: 0,
+            file_id: self.id,
+            buffer,
         };
         let reply = self.engine.ask(Command::SetInfo, &request, 1).await?;
         match reply.header.status {
             NtStatus::SUCCESS => Ok(()),
             refused => Err(convert::status(Command::SetInfo, refused)),
         }
+    }
+
+    async fn set_len(&self, len: u64) -> Result<(), ShareError> {
+        match self.set_size(END_OF_FILE_INFORMATION, len).await? {
+            NtStatus::SUCCESS => Ok(()),
+            refused => Err(convert::status(Command::SetInfo, refused)),
+        }
+    }
+
+    async fn reserve(&self, len: u64) -> Result<(), ShareError> {
+        let holds = self.len().await?;
+        // An allocation below the file's length would cut it.
+        let room = len.max(holds);
+        match self.set_size(ALLOCATION_INFORMATION, room).await? {
+            NtStatus::SUCCESS => {}
+            refused => return Err(convert::reserve_status(refused)),
+        }
+        if holds < len {
+            self.set_len(len).await?;
+        }
+        Ok(())
+    }
+
+    async fn mark_sparse(&self) -> Result<(), ShareError> {
+        let request = IoctlRequest {
+            ctl_code: SET_SPARSE,
+            file_id: self.id,
+            max_input_response: 0,
+            max_output_response: 0,
+            flags: SMB2_0_IOCTL_IS_FSCTL,
+            input_data: vec![1],
+        };
+        let reply = self.engine.ask(Command::Ioctl, &request, 1).await?;
+        match reply.header.status {
+            NtStatus::SUCCESS => Ok(()),
+            refused => Err(convert::sparse_status(refused)),
+        }
+    }
+
+    pub(super) async fn facts(&self) -> Result<FileFacts, ShareError> {
+        let volume = self.engine.volume().await?;
+        let request = QueryInfoRequest {
+            info_type: InfoType::File,
+            file_info_class: ALL_INFORMATION,
+            output_buffer_length: ALL_INFORMATION_LEN,
+            additional_information: 0,
+            flags: 0,
+            file_id: self.id,
+            input_buffer: Vec::new(),
+        };
+        let reply = self.engine.ask(Command::QueryInfo, &request, 1).await?;
+        let status = reply.header.status;
+        if !status.is_success_or_partial() {
+            return Err(convert::status(Command::QueryInfo, status));
+        }
+        let found = QueryInfoResponse::unpack(&mut ReadCursor::new(&reply.body))
+            .map_err(|error| self.engine.cause(error))?;
+        facts(&found.output_buffer, volume).ok_or(ShareError::Malformed)
     }
 
     async fn len(&self) -> Result<u64, ShareError> {
@@ -305,7 +427,7 @@ impl OpenFile {
         end_of_file(&found.output_buffer).ok_or(ShareError::Malformed)
     }
 
-    async fn flush(&self) -> Result<(), ShareError> {
+    pub(super) async fn flush(&self) -> Result<(), ShareError> {
         let request = FlushRequest { file_id: self.id };
         let reply = self.engine.ask(Command::Flush, &request, 1).await?;
         match reply.header.status {
@@ -314,7 +436,7 @@ impl OpenFile {
         }
     }
 
-    async fn close(&self) -> Result<(), ShareError> {
+    pub(super) async fn close(&self) -> Result<(), ShareError> {
         self.engine.alive()?;
         self.closing.store(true, Ordering::Release);
         let mut conn = self.engine.conn.clone();
@@ -331,6 +453,28 @@ impl OpenFile {
 fn end_of_file(information: &[u8]) -> Option<u64> {
     let bytes = information.get(8..16)?.try_into().ok()?;
     u64::try_from(i64::from_le_bytes(bytes)).ok()
+}
+
+/// Out of a FileAllInformation: the times and attributes, then the sizes, then
+/// the file's number.
+fn facts(information: &[u8], volume: Option<u64>) -> Option<FileFacts> {
+    let number = |at: usize| -> Option<u64> {
+        let bytes = information.get(at..at + 8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(bytes))
+    };
+    let attributes = information.get(32..36)?.try_into().ok()?;
+    let attributes = FileAttributes(u32::from_le_bytes(attributes));
+    let file = number(64)?;
+    Some(FileFacts {
+        size: end_of_file(information.get(40..)?)?,
+        modified: streams::system_time(FileTime(number(16)?)),
+        accessed: streams::known_time(FileTime(number(8)?)),
+        created: streams::known_time(FileTime(number(0)?)),
+        read_only: attributes.contains(FileAttributes::READONLY),
+        identity: volume
+            .filter(|_| file != 0)
+            .map(|volume| FileIdentity { volume, file }),
+    })
 }
 
 impl WireWork {
@@ -458,6 +602,41 @@ impl EngineWork for WireWork {
         self.run(held, |file| async move { file.len().await }).await
     }
 
+    async fn facts(&self) -> Result<FileFacts, ShareError> {
+        self.file.engine.alive()?;
+        let held = Arc::clone(&self.gate).write_owned().await.downgrade();
+        self.run(held, |file| async move { file.facts().await })
+            .await
+    }
+
+    async fn mark_sparse(&self) -> Result<(), ShareError> {
+        let engine = &self.file.engine;
+        engine.alive()?;
+        match engine.capabilities.sparse_files {
+            SparseFiles::Unsupported => return Err(ShareError::SparseUnsupported),
+            SparseFiles::Supported | SparseFiles::Unknown => {}
+        }
+        let alone = Arc::clone(&self.gate).write_owned().await;
+        self.run(alone, |file| async move { file.mark_sparse().await })
+            .await
+    }
+
+    async fn set_read_only(&self, read_only: bool) -> Result<(), ShareError> {
+        self.file.engine.alive()?;
+        let alone = Arc::clone(&self.gate).write_owned().await;
+        self.run(alone, move |file| async move {
+            file.set_read_only(read_only).await
+        })
+        .await
+    }
+
+    async fn reserve(&self, len: u64) -> Result<(), ShareError> {
+        self.file.engine.alive()?;
+        let alone = Arc::clone(&self.gate).write_owned().await;
+        self.run(alone, move |file| async move { file.reserve(len).await })
+            .await
+    }
+
     async fn flush(&self) -> Result<(), ShareError> {
         self.file.engine.alive()?;
         // Alone for a moment: every write started before is answered then. New
@@ -479,11 +658,11 @@ impl EngineWork for WireWork {
 
 #[cfg(test)]
 mod tests {
-    use super::super::scripted::{Asked, FILE, MAX_TRANSFER, Script, Server, connected};
+    use super::super::scripted::{Asked, FILE, MAX_TRANSFER, Script, Server, VOLUME, connected};
     use super::*;
-    use crate::engine::{Engine, SparseFiles};
+    use crate::engine::Engine;
     use crate::error::Command as Failed;
-    use crate::path::{NamePolicy, SharePath};
+    use crate::path::NamePolicy;
     use crate::work::WorkHandle;
 
     const PART: usize = MAX_TRANSFER as usize;
@@ -524,6 +703,7 @@ mod tests {
             (WorkOpen::CreateNew, CreateDisposition::FileCreate),
             (WorkOpen::Existing, CreateDisposition::FileOpen),
             (WorkOpen::CreateOrOpen, CreateDisposition::FileOpenIf),
+            (WorkOpen::Replace, CreateDisposition::FileOpenIf),
         ] {
             let (engine, mut server) = connected(Script::default()).await;
             let file = path();
@@ -531,7 +711,11 @@ mod tests {
             opened.map(drop).unwrap();
             assert_eq!(asked.create_disposition, disposition);
             assert_eq!(asked.name, "dir\\file");
-            assert_eq!(asked.share_access.0, ShareAccess::FILE_SHARE_READ);
+            assert_eq!(asked.create_options, 0x0020_0040);
+            assert_eq!(
+                asked.share_access.0,
+                ShareAccess::FILE_SHARE_READ | ShareAccess::FILE_SHARE_DELETE
+            );
             assert_eq!(server.closed().await, FILE);
         }
     }
@@ -679,6 +863,13 @@ mod tests {
         assert_eq!(file.flush().await, Err(ShareError::ConnectionLost));
         assert_eq!(file.len().await, Err(ShareError::ConnectionLost));
         assert_eq!(file.set_len(0).await, Err(ShareError::ConnectionLost));
+        assert_eq!(file.reserve(1).await, Err(ShareError::ConnectionLost));
+        assert_eq!(file.mark_sparse().await, Err(ShareError::ConnectionLost));
+        assert_eq!(
+            file.set_read_only(true).await,
+            Err(ShareError::ConnectionLost)
+        );
+        assert_eq!(file.facts().await, Err(ShareError::ConnectionLost));
         assert_eq!(
             file.read_at(0, &mut [0]).await,
             Err(ShareError::ConnectionLost)
@@ -831,6 +1022,329 @@ mod tests {
         assert_eq!(asked.buffer, 3u64.to_le_bytes());
         server.resized(&request).await;
         assert_eq!(cutting.await.unwrap(), Ok(()));
+    }
+
+    fn sparse(file_system: Result<u32, NtStatus>) -> Script {
+        Script {
+            file_system,
+            ..Script::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_is_marked_sparse_after_the_writes_before_it() {
+        for file_system in [Ok(0x0000_0040), Err(NtStatus::ACCESS_DENIED)] {
+            let (_engine, file, mut server) = work(sparse(file_system)).await;
+            for (status, expected) in [
+                (NtStatus::SUCCESS, Ok(())),
+                (NtStatus::NOT_SUPPORTED, Err(ShareError::SparseUnsupported)),
+                (
+                    NtStatus::INVALID_DEVICE_REQUEST,
+                    Err(ShareError::SparseUnsupported),
+                ),
+                (NtStatus::ACCESS_DENIED, Err(ShareError::AccessDenied)),
+            ] {
+                let writing = write(&file, 0, vec![1; 10]);
+                let (request, _, _) = server.write().await;
+                let marking = {
+                    let file = Arc::clone(&file);
+                    tokio::spawn(async move { file.mark_sparse().await })
+                };
+                server.wrote(&request, 10).await;
+                assert_eq!(writing.await.unwrap(), Ok(()));
+                let request = server.next().await;
+                let Asked::Ioctl(asked) = &request.asked else {
+                    panic!("not a mark");
+                };
+                assert_eq!((asked.ctl_code, asked.file_id), (0x0009_00C4, FILE));
+                assert_eq!((asked.flags, asked.input_data.as_slice()), (1, &[1][..]));
+                if status == NtStatus::SUCCESS {
+                    server.controlled(&request).await;
+                } else {
+                    server.refuse(&request, status).await;
+                }
+                assert_eq!(marking.await.unwrap(), expected);
+            }
+        }
+    }
+
+    fn basic_information(attributes: u32) -> Vec<u8> {
+        let mut bytes = vec![0; 40];
+        bytes[32..36].copy_from_slice(&attributes.to_le_bytes());
+        bytes
+    }
+
+    #[tokio::test]
+    async fn an_open_file_turns_read_only_after_the_writes_before_it_and_back() {
+        let (_engine, file, mut server) = work(Script::default()).await;
+        let writing = write(&file, 0, vec![1; 10]);
+        let (request, _, _) = server.write().await;
+        let marking = {
+            let file = Arc::clone(&file);
+            tokio::spawn(async move { file.set_read_only(true).await })
+        };
+        // The write is given up on, and the mark still waits for it.
+        writing.abort();
+        assert!(writing.await.unwrap_err().is_cancelled());
+        server.wrote(&request, 10).await;
+        // By its handle: nothing is opened.
+        server
+            .told(InfoType::File, 4, basic_information(0x20))
+            .await;
+        assert_eq!(server.set().await, (4, basic_information(0x21)));
+        assert_eq!(marking.await.unwrap(), Ok(()));
+
+        for (has, read_only, sent) in [
+            (0x21, true, None),
+            (0x21, false, Some(0x20)),
+            (0x01, false, Some(0x80)),
+            // Sparse is not for this request to set.
+            (0x0220, true, Some(0x21)),
+            (0x20, false, None),
+        ] {
+            let (set, ()) = tokio::join!(file.set_read_only(read_only), async {
+                let has = basic_information(has);
+                server.told(InfoType::File, 4, has).await;
+                if let Some(sent) = sent {
+                    assert_eq!(server.set().await, (4, basic_information(sent)));
+                }
+            });
+            assert_eq!(set, Ok(()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mark_that_is_refused_says_why() {
+        let (_engine, file, mut server) = work(Script::default()).await;
+        let (set, ()) = tokio::join!(file.set_read_only(true), async {
+            let request = server.question(InfoType::File, 4).await;
+            server.refuse(&request, NtStatus::ACCESS_DENIED).await;
+        });
+        assert_eq!(set, Err(ShareError::AccessDenied));
+        let (set, ()) = tokio::join!(file.set_read_only(true), async {
+            server.told(InfoType::File, 4, vec![0; 35]).await;
+        });
+        assert_eq!(set, Err(ShareError::Malformed));
+        let (set, ()) = tokio::join!(file.set_read_only(true), async {
+            server
+                .told(InfoType::File, 4, basic_information(0x20))
+                .await;
+            let request = server.next().await;
+            assert!(matches!(request.asked, Asked::SetInfo(_)));
+            server.refuse(&request, NtStatus::ACCESS_DENIED).await;
+        });
+        assert_eq!(set, Err(ShareError::AccessDenied));
+    }
+
+    #[tokio::test]
+    async fn a_share_without_sparse_files_is_not_asked_for_one() {
+        let (_engine, file, mut server) = work(sparse(Ok(0))).await;
+        assert_eq!(file.mark_sparse().await, Err(ShareError::SparseUnsupported));
+        // The next thing the server sees is the next call.
+        let (len, ()) = tokio::join!(file.len(), server.length(standard_information(5)));
+        assert_eq!(len, Ok(5));
+    }
+
+    #[tokio::test]
+    async fn room_is_set_aside_without_ever_cutting_the_file() {
+        let (_engine, file, mut server) = work(Script::default()).await;
+        let size = |size: u64| size.to_le_bytes().to_vec();
+        for (holds, asked, expected) in [
+            (10, 100, vec![(19, size(100)), (20, size(100))]),
+            (100, 100, vec![(19, size(100))]),
+            (500, 100, vec![(19, size(500))]),
+        ] {
+            let (reserved, ()) = tokio::join!(file.reserve(asked), async {
+                server.length(standard_information(holds)).await;
+                for expected in expected {
+                    assert_eq!(server.set().await, expected);
+                }
+            });
+            assert_eq!(reserved, Ok(()));
+        }
+        let last = i64::MAX.unsigned_abs();
+        assert_eq!(
+            file.reserve(last + 1).await,
+            Err(ShareError::TooLarge {
+                size: last + 1,
+                cap: last
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn room_that_is_refused_leaves_the_length_alone() {
+        let (_engine, file, mut server) = work(Script::default()).await;
+        for (status, expected) in [
+            (NtStatus::DISK_FULL, ShareError::NoRoom),
+            (NtStatus(0xC000_0044), ShareError::QuotaExceeded),
+            (NtStatus::NOT_SUPPORTED, ShareError::ReserveUnsupported),
+            (NtStatus::INVALID_INFO_CLASS, ShareError::ReserveUnsupported),
+        ] {
+            let (reserved, ()) = tokio::join!(file.reserve(100), async {
+                server.length(standard_information(0)).await;
+                let request = server.next().await;
+                assert!(matches!(request.asked, Asked::SetInfo(_)));
+                server.refuse(&request, status).await;
+            });
+            assert_eq!(reserved, Err(expected));
+        }
+        // Nothing but the next call follows.
+        let (len, ()) = tokio::join!(file.len(), server.length(standard_information(0)));
+        assert_eq!(len, Ok(0));
+    }
+
+    #[tokio::test]
+    async fn room_is_set_aside_after_the_writes_before_it() {
+        let (_engine, file, mut server) = work(Script::default()).await;
+        let writing = write(&file, 0, vec![1; 10]);
+        let (request, _, _) = server.write().await;
+        let reserving = {
+            let file = Arc::clone(&file);
+            tokio::spawn(async move { file.reserve(5).await })
+        };
+        server.wrote(&request, 10).await;
+        assert_eq!(writing.await.unwrap(), Ok(()));
+        server.length(standard_information(10)).await;
+        assert_eq!(server.set().await, (19, 10u64.to_le_bytes().to_vec()));
+        assert_eq!(reserving.await.unwrap(), Ok(()));
+    }
+
+    /// Created, read and written on the first, second and third day of SMB
+    /// time, 77 bytes long, and read-only.
+    fn all_information(file: u64) -> Vec<u8> {
+        const DAY: u64 = 864_000_000_000;
+        let mut bytes = vec![0; 100];
+        for (at, value) in [
+            (0, DAY),
+            (8, 2 * DAY),
+            (16, 3 * DAY),
+            (24, 4 * DAY),
+            (40, 4096),
+            (48, 77),
+            (64, file),
+        ] {
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[32] = 0x21;
+        bytes
+    }
+
+    #[tokio::test]
+    async fn the_facts_come_in_one_question_after_the_writes_before_it() {
+        let (_engine, file, mut server) = work(Script::default()).await;
+        let writing = write(&file, 0, vec![1; 10]);
+        let (request, _, _) = server.write().await;
+        let asking = {
+            let file = Arc::clone(&file);
+            tokio::spawn(async move { file.facts().await })
+        };
+        server.wrote(&request, 10).await;
+        assert_eq!(writing.await.unwrap(), Ok(()));
+        // Which volume it is, once for the whole connection.
+        assert_eq!(server.stated(0x10).await, "");
+        let request = server.question(InfoType::File, 18).await;
+        let whole = QueryInfoResponse {
+            output_buffer: all_information(42),
+        };
+        // The path at the end did not fit.
+        server.answer_in_part(&request, &whole).await;
+        let day = |day: u64| streams::system_time(FileTime(day * 864_000_000_000));
+        let expected = FileFacts {
+            size: 77,
+            modified: day(3),
+            accessed: Some(day(2)),
+            created: Some(day(1)),
+            read_only: true,
+            identity: Some(FileIdentity {
+                volume: u64::from(VOLUME),
+                file: 42,
+            }),
+        };
+        assert_eq!(asking.await.unwrap(), Ok(expected));
+
+        let mut blank = all_information(0);
+        blank[..16].fill(0);
+        blank[32] = 0x80;
+        let (facts, ()) = tokio::join!(file.facts(), server.told(InfoType::File, 18, blank));
+        assert_eq!(
+            facts,
+            Ok(FileFacts {
+                accessed: None,
+                created: None,
+                read_only: false,
+                identity: None,
+                ..expected
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn facts_that_make_no_sense_are_malformed() {
+        let (_engine, file, mut server) = work(Script::default()).await;
+        let mut negative = all_information(42);
+        negative[48..56].copy_from_slice(&(-1i64).to_le_bytes());
+        let mut asked_before = false;
+        for reply in [negative, all_information(42)[..71].to_vec(), Vec::new()] {
+            let (facts, ()) = tokio::join!(file.facts(), async {
+                if !asked_before {
+                    server.stated(0x10).await;
+                }
+                server.told(InfoType::File, 18, reply).await;
+            });
+            asked_before = true;
+            assert_eq!(facts, Err(ShareError::Malformed));
+        }
+        let (facts, ()) = tokio::join!(file.facts(), async {
+            let request = server.question(InfoType::File, 18).await;
+            server.refuse(&request, NtStatus::ACCESS_DENIED).await;
+        });
+        assert_eq!(facts, Err(ShareError::AccessDenied));
+    }
+
+    #[tokio::test]
+    async fn a_reader_keeps_nobody_out_and_knows_its_file() {
+        let (engine, mut server) = connected(Script::default()).await;
+        let name = path();
+        let holds = u64::from(MAX_TRANSFER) + 10;
+        let (opened, asked) =
+            tokio::join!(engine.open_read(&name), server.opened_with(FILE, holds));
+        let mut reader = opened.unwrap();
+        assert_eq!(asked.name, "dir\\file");
+        assert_eq!(asked.create_disposition, CreateDisposition::FileOpen);
+        assert_eq!(asked.share_access.0, 7);
+        assert_eq!(reader.size(), holds);
+
+        // No question goes past the end, and none is over the largest read.
+        let (read, ()) = tokio::join!(reader.read_at(4, u32::MAX), async {
+            for (offset, length) in [(4, MAX_TRANSFER), (4 + u64::from(MAX_TRANSFER), 6)] {
+                let request = server.next().await;
+                let Asked::Read(asked) = &request.asked else {
+                    panic!("not a read");
+                };
+                assert_eq!((asked.offset, asked.length), (offset, length));
+                server.read(&request, vec![1; length as usize]).await;
+            }
+        });
+        assert!(read.unwrap() == vec![1; MAX_TRANSFER as usize + 6]);
+        assert_eq!(reader.read_at(holds, 10).await, Ok(Vec::new()));
+
+        let (facts, ()) = tokio::join!(reader.facts(), async {
+            server.stated(0x10).await;
+            server.told(InfoType::File, 18, all_information(42)).await;
+        });
+        assert_eq!(facts.unwrap().size, 77);
+        let ((), closed) = tokio::join!(reader.close(), server.closed());
+        assert_eq!(closed, FILE);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_reader_is_closed() {
+        let (engine, mut server) = connected(Script::default()).await;
+        let name = path();
+        let (opened, _) = tokio::join!(engine.open_read(&name), server.opened(FILE));
+        drop(opened.unwrap());
+        assert_eq!(server.closed().await, FILE);
     }
 
     #[test]
