@@ -4,6 +4,7 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 
+use crate::copy::CopyAbort;
 use crate::error::ShareError;
 use crate::path::{ShareName, SharePath};
 use crate::work::WorkOpen;
@@ -164,6 +165,13 @@ pub(crate) trait Engine: Send + Sync {
     /// The bytes copied. Never overwrites `to`.
     /// `IsALink` when either name is a link's.
     async fn server_copy(&self, from: &SharePath, to: &SharePath) -> Result<u64, ShareError>;
+    /// The same, a part at a time. `CopyUnsupported` before anything is
+    /// created, when the server says so.
+    async fn start_copy(
+        &self,
+        from: &SharePath,
+        to: &SharePath,
+    ) -> Result<Box<dyn EngineCopy>, ShareError>;
     async fn set_modified(&self, path: &SharePath, at: SystemTime) -> Result<(), ShareError>;
     async fn set_read_only(&self, path: &SharePath, read_only: bool) -> Result<(), ShareError>;
     /// This and every other way to open a file answers `IsALink` for a link,
@@ -212,6 +220,22 @@ pub(crate) trait EngineWrite: Send {
     async fn finish(self: Box<Self>) -> Result<u64, ShareError>;
     /// Closes the file. What was written stays under its name.
     async fn abort(self: Box<Self>);
+}
+
+/// A copy between two open files. Dropping it before it is finished or aborted
+/// removes the new file through its own handle, without waiting.
+#[async_trait]
+pub(crate) trait EngineCopy: Send + Sync {
+    /// The source's length when it was opened.
+    fn len(&self) -> u64;
+    /// The bytes copied, as far as the server has answered.
+    fn copied(&self) -> u64;
+    /// Copies up to `most` bytes, which is never 0, and at least one unless
+    /// all are copied.
+    async fn step(&mut self, most: u32) -> Result<(), ShareError>;
+    /// Keeps the new file only when it is whole. Returns its length.
+    async fn finish(self: Box<Self>) -> Result<u64, ShareError>;
+    async fn abort(self: Box<Self>) -> CopyAbort;
 }
 
 /// A file open for reading and writing at any position. Calls may overlap.

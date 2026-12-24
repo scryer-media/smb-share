@@ -30,8 +30,8 @@ use scenarios::{
     read_all, released, resume_and_finish, upload_to_checkpoint,
 };
 use smb_share::{
-    ConnectOptions, Credentials, DialRefused, Dialect, EntryKind, Protection, Share, ShareDial,
-    ShareError, SharePath, ShareTarget, SignIn, Stream, WorkOpen,
+    ConnectOptions, CopyAbort, Credentials, DialRefused, Dialect, EntryKind, Protection, Share,
+    ShareDial, ShareError, SharePath, ShareTarget, SignIn, Stream, WorkOpen,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -383,6 +383,13 @@ scenarios! {
     rename_replace_is_for_files_only;
     a_hard_link_is_the_same_file;
     server_copy_makes_another_file;
+    a_copy_is_made_in_steps;
+    an_empty_file_is_copied_without_a_step;
+    a_stepped_copy_never_takes_a_name;
+    an_aborted_copy_removes_only_its_own_file;
+    a_dropped_copy_leaves_nothing;
+    a_source_that_changes_length_is_noticed;
+    a_copy_with_steps_left_is_not_finished;
     place_does_what_was_preferred;
     place_never_overwrites;
     small_files_are_capped_and_exclusive;
@@ -429,7 +436,15 @@ async fn the_server_holds_what_was_placed() {
     let delivered = upload.finish().await.expect("finish");
     share.hard_link(&file, &link).await.expect("link");
     share.server_copy(&file, &copy).await.expect("copy");
-    for placed in [&file, &link, &copy] {
+    let stepped = at(&dir, "stepped");
+    let mut copying = share
+        .start_server_copy(&file, &stepped)
+        .await
+        .expect("start");
+    copying.set_step_bytes(3_000_000);
+    while !copying.step().await.expect("step").complete {}
+    copying.finish().await.expect("finish");
+    for placed in [&file, &link, &copy, &stepped] {
         verify_bytes(placed, &bytes);
     }
     let inode = delivered.identity.expect("an identity").file;
@@ -511,6 +526,31 @@ async fn cancel_after<F: Future>(polls: usize, future: F) {
     .await;
 }
 
+/// Nothing is removed by name after a cut, so the partial file stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn a_copy_whose_connection_is_cut_cannot_confirm_its_removal() {
+    let (share, switch) = connect_with_switch().await;
+    let dir = own_folder(&share, "a_cut_copy").await;
+    let (from, to) = (at(&dir, "from"), at(&dir, "to"));
+    share
+        .write_small(&from, b"0123456789")
+        .await
+        .expect("write");
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    copy.set_step_bytes(4);
+    copy.step().await.expect("step");
+    switch.cut();
+    assert_eq!(copy.step().await, Err(ShareError::ConnectionLost));
+    assert_eq!(
+        copy.abort().await,
+        CopyAbort::Unconfirmed(ShareError::ConnectionLost)
+    );
+    let share = connect().await;
+    assert_eq!(names(&share, &dir).await, ["from", "to"]);
+    share.close().await;
+}
+
 /// After a call is dropped part-way, the share answers correctly or says the connection is lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the Samba rig"]
@@ -524,7 +564,7 @@ async fn a_dropped_call_leaves_the_share_correct_or_lost() {
     upload.finish().await.expect("finish");
 
     for polls in 1..=6 {
-        for call in 0..14 {
+        for call in 0..15 {
             let new = at(&dir, &format!("new {polls} {call}"));
             match call {
                 0 => cancel_after(polls, share.stat(&known)).await,
@@ -540,6 +580,14 @@ async fn a_dropped_call_leaves_the_share_correct_or_lost() {
                 10 => cancel_after(polls, share.rename_replace(&new, &at(&dir, "x"))).await,
                 11 => cancel_after(polls, share.remove_file(&new)).await,
                 12 => cancel_after(polls, share.open_read(&known)).await,
+                13 => {
+                    cancel_after(polls, async {
+                        let mut copy = share.start_server_copy(&known, &new).await?;
+                        copy.step().await?;
+                        copy.finish().await
+                    })
+                    .await;
+                }
                 _ => {
                     cancel_after(polls, async {
                         let mut upload = share.upload(&new, READ_BACK).await?;

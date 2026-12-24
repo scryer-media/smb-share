@@ -14,6 +14,7 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod copy;
 mod dial;
 pub mod discovery;
 mod engine;
@@ -26,6 +27,7 @@ mod target;
 mod upload;
 mod work;
 
+pub use copy::{CopyAbort, CopyProgress, ServerCopy};
 pub use dial::{DialRefused, ShareDial, Stream};
 #[cfg(feature = "test-support")]
 pub use engine::memory::MemoryShare;

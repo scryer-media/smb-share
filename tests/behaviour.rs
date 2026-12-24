@@ -9,8 +9,8 @@ use scenarios::{
     read_all, read_work, resume_and_finish, upload_to_checkpoint, work,
 };
 use smb_share::{
-    Checkpoint, Command, EntryKind, MemoryShare, Placement, Prefer, Share, ShareError, SharePath,
-    SparseFiles, VerifyFailure, WorkOpen,
+    Checkpoint, Command, CopyAbort, EntryKind, MemoryShare, Placement, Prefer, Share, ShareError,
+    SharePath, SparseFiles, VerifyFailure, WorkOpen,
 };
 
 const ROOM: u64 = 64 * 1024 * 1024;
@@ -54,6 +54,13 @@ scenarios! {
     rename_replace_is_for_files_only;
     a_hard_link_is_the_same_file;
     server_copy_makes_another_file;
+    a_copy_is_made_in_steps;
+    an_empty_file_is_copied_without_a_step;
+    a_stepped_copy_never_takes_a_name;
+    an_aborted_copy_removes_only_its_own_file;
+    a_dropped_copy_leaves_nothing;
+    a_source_that_changes_length_is_noticed;
+    a_copy_with_steps_left_is_not_finished;
     place_does_what_was_preferred;
     place_never_overwrites;
     small_files_are_capped_and_exclusive;
@@ -293,6 +300,10 @@ async fn no_copy_follows_a_link() {
         for (from, to) in [(link, &new), (&source, link)] {
             assert_eq!(share.server_copy(from, to).await, Err(ShareError::IsALink));
             assert_eq!(
+                share.start_server_copy(from, to).await.err(),
+                Some(ShareError::IsALink)
+            );
+            assert_eq!(
                 share.place(from, to, Prefer::Copy).await,
                 Err(ShareError::IsALink)
             );
@@ -465,6 +476,112 @@ async fn a_resumed_read_back_checks_the_part_written_before() {
         Some(ShareError::VerifyFailed(VerifyFailure::ContentDiffers))
     );
     assert_eq!(names(&share, &dir).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_share_without_copies_starts_none() {
+    let (memory, share, dir) = fresh().await;
+    let (from, to) = (at(&dir, "from"), at(&dir, "to"));
+    share
+        .write_small(&from, b"0123456789")
+        .await
+        .expect("write");
+    memory.set_copy_supported(false);
+    let refused = share.start_server_copy(&from, &to).await.err();
+    assert_eq!(refused, Some(ShareError::CopyUnsupported));
+    assert_eq!(names(&share, &dir).await, ["from"]);
+
+    // Some servers only say so to the first step.
+    memory.set_copy_supported(true);
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    memory.set_copy_supported(false);
+    assert_eq!(copy.step().await, Err(ShareError::CopyUnsupported));
+    assert_eq!(copy.abort().await, CopyAbort::Removed);
+    assert_eq!(names(&share, &dir).await, ["from"]);
+}
+
+#[tokio::test]
+async fn a_failed_step_can_be_tried_again_or_aborted() {
+    let (memory, share, dir) = fresh().await;
+    let (from, to) = (at(&dir, "from"), at(&dir, "to"));
+    share
+        .write_small(&from, b"0123456789")
+        .await
+        .expect("write");
+    let free = share.free_space().await.expect("space").free_bytes;
+    memory.set_copy_batch(4);
+    memory.fail_copy_step(2, ShareError::AccessDenied);
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    assert_eq!(copy.step().await.expect("step").copied, 4);
+    assert_eq!(copy.step().await, Err(ShareError::AccessDenied));
+    assert_eq!(copy.copied(), 4);
+    assert_eq!(copy.step().await.expect("step").copied, 8);
+    memory.fail_copy_step(1, ShareError::NoRoom);
+    assert_eq!(copy.step().await, Err(ShareError::NoRoom));
+    assert_eq!(copy.abort().await, CopyAbort::Removed);
+    assert_eq!(names(&share, &dir).await, ["from"]);
+    let space = share.free_space().await.expect("space");
+    assert_eq!(space.free_bytes, free);
+}
+
+#[tokio::test]
+async fn a_copy_that_does_not_fit_is_no_room() {
+    let memory = MemoryShare::new(15);
+    let share = memory.share();
+    let (from, to) = (path("from"), path("to"));
+    share
+        .write_small(&from, b"0123456789")
+        .await
+        .expect("write");
+    memory.set_copy_batch(4);
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    copy.step().await.expect("it fits");
+    assert_eq!(copy.step().await, Err(ShareError::NoRoom));
+    drop(copy);
+    assert_eq!(names(&share, &path("")).await, ["from"]);
+    assert_eq!(share.free_space().await.expect("space").free_bytes, 5);
+}
+
+#[tokio::test]
+async fn a_lost_connection_leaves_the_partial_copy() {
+    for (after, left) in [(false, &b"0123"[..]), (true, &b"01234567"[..])] {
+        let (memory, share, dir) = fresh().await;
+        let (from, to) = (at(&dir, "from"), at(&dir, "to"));
+        share
+            .write_small(&from, b"0123456789")
+            .await
+            .expect("write");
+        memory.set_copy_batch(4);
+        if after {
+            memory.lose_connection_after_copy_step(2);
+        } else {
+            memory.lose_connection_before_copy_step(2);
+        }
+        let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+        copy.step().await.expect("step");
+        assert_eq!(copy.step().await, Err(ShareError::ConnectionLost));
+        assert_eq!(copy.copied(), 4);
+        assert_eq!(
+            copy.abort().await,
+            CopyAbort::Unconfirmed(ShareError::ConnectionLost)
+        );
+        assert_eq!(memory.file_bytes(&to).as_deref(), Some(left));
+        // Nobody is writing it any more.
+        let again = memory.share();
+        again.remove_file(&to).await.expect("remove");
+        assert_eq!(names(&again, &dir).await, ["from"]);
+    }
+}
+
+#[tokio::test]
+async fn a_partial_copy_that_became_read_only_is_kept() {
+    let (memory, share, dir) = fresh().await;
+    let (from, to) = (at(&dir, "from"), at(&dir, "to"));
+    share.write_small(&from, b"bytes").await.expect("write");
+    let copy = share.start_server_copy(&from, &to).await.expect("start");
+    assert!(memory.set_read_only(&to));
+    assert_eq!(copy.abort().await, CopyAbort::Kept(ShareError::ReadOnly));
+    assert_eq!(names(&share, &dir).await, ["from", "to"]);
 }
 
 #[tokio::test]

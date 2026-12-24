@@ -20,11 +20,12 @@ use smb2::{
     CompoundOp, FileAttributes, FileTimes, FileWriter, ListOptions, WriteCheckpoint, encode_path,
 };
 
+use super::copy::{CopyFiles, WireCopy};
 use super::streams::{self, WireListing, WireRead, WireWrite};
 use super::{WireEngine, cause, convert, work};
 use crate::engine::{
-    Capabilities, Engine, EngineRead, EngineWork, EngineWrite, Entry, FileIdentity, ListCursor,
-    Space,
+    Capabilities, Engine, EngineCopy, EngineRead, EngineWork, EngineWrite, Entry, FileIdentity,
+    ListCursor, Space,
 };
 use crate::error::{ResumeRefusal, ShareError};
 use crate::path::{NameRefused, SharePath};
@@ -34,7 +35,7 @@ use crate::work::WorkOpen;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 /// Open a link itself, not what it leads to.
 const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-const SHARE_ALL: u32 =
+pub(super) const SHARE_ALL: u32 =
     ShareAccess::FILE_SHARE_READ | ShareAccess::FILE_SHARE_WRITE | ShareAccess::FILE_SHARE_DELETE;
 /// FileInternalInformation
 const INTERNAL_INFORMATION: u8 = 6;
@@ -404,80 +405,6 @@ impl WireEngine {
         }
     }
 
-    async fn copy(&mut self, from: &SharePath, to: &SharePath) -> Result<u64, ShareError> {
-        let (source, opened) = self
-            .clone()
-            .open_itself(
-                from,
-                FileAccessMask::FILE_READ_DATA,
-                SHARE_ALL,
-                CreateDisposition::FileOpen,
-            )
-            .await?;
-        // The server copies only into a file that is open for reading too.
-        let made = self
-            .clone()
-            .open_itself(
-                to,
-                FileAccessMask::FILE_READ_DATA
-                    | FileAccessMask::FILE_WRITE_DATA
-                    | FileAccessMask::FILE_WRITE_ATTRIBUTES,
-                SHARE_ALL,
-                CreateDisposition::FileCreate,
-            )
-            .await;
-        let (target, _) = match made {
-            Ok(made) => made,
-            Err(error) => {
-                let _ = source.close().await;
-                return Err(match error {
-                    // To the caller the name is taken either way.
-                    ShareError::IsADirectory => ShareError::AlreadyExists,
-                    error => error,
-                });
-            }
-        };
-        let copied = self.copy_all(&source, &target, opened.end_of_file).await;
-        let _ = target.close().await;
-        let _ = source.close().await;
-        if copied.is_err() {
-            let name = to.to_string();
-            let _ = self.tree.delete_file(&mut self.conn, &name).await;
-        }
-        copied
-    }
-
-    async fn copy_all(
-        &mut self,
-        source: &work::OpenFile,
-        target: &work::OpenFile,
-        len: u64,
-    ) -> Result<u64, ShareError> {
-        let key = self
-            .tree
-            .request_resume_key(&mut self.conn, source.id())
-            .await
-            .map_err(|error| self.copy_cause(error))?;
-        let copied = self
-            .tree
-            .server_side_copy_range(&mut self.conn, target.id(), &key, 0, 0, len)
-            .await
-            .map_err(|error| self.copy_cause(error))?;
-        match target.flush().await {
-            Ok(()) => Ok(copied),
-            // Without it the copy is not known to be on the disk.
-            Err(ShareError::FlushUnsupported) => Err(ShareError::CopyUnsupported),
-            Err(error) => Err(error),
-        }
-    }
-
-    fn copy_cause(&self, error: smb2::Error) -> ShareError {
-        match convert::copy_error(error) {
-            ShareError::ConnectionLost => self.cause(smb2::Error::Disconnected),
-            error => error,
-        }
-    }
-
     async fn mark_read_only(&mut self, path: &str, read_only: bool) -> Result<(), ShareError> {
         let attributes = self.info(path).await?.attributes;
         let Some(wanted) = with_read_only(attributes, read_only) else {
@@ -667,8 +594,22 @@ impl Engine for WireEngine {
         named(from, ShareError::IsADirectory)?;
         named(to, ShareError::AlreadyExists)?;
         let (from, to) = (from.clone(), to.clone());
-        self.run(|mut on| async move { on.copy(&from, &to).await })
+        self.run(|on| async move { CopyFiles::whole(on, &from, &to).await })
             .await
+    }
+
+    async fn start_copy(
+        &self,
+        from: &SharePath,
+        to: &SharePath,
+    ) -> Result<Box<dyn EngineCopy>, ShareError> {
+        named(from, ShareError::IsADirectory)?;
+        named(to, ShareError::AlreadyExists)?;
+        let (from, to) = (from.clone(), to.clone());
+        let files = self
+            .run(|on| async move { CopyFiles::start(on, &from, &to).await })
+            .await?;
+        Ok(Box::new(WireCopy::new(files)))
     }
 
     async fn set_modified(&self, path: &SharePath, at: SystemTime) -> Result<(), ShareError> {
@@ -1125,20 +1066,29 @@ mod tests {
         }
     }
 
-    /// The source is open as `OPEN` and holds 10 bytes, and the target as
-    /// `FILE`. Expects the request for the source's key.
-    async fn copying(server: &mut Server) -> super::super::scripted::Request {
+    /// Expects the source to be opened, as `OPEN` and with 10 bytes, and then
+    /// the request for its key, before anything is created.
+    async fn keyed(server: &mut Server) -> super::super::scripted::Request {
         let from = server.opened_with(OPEN, 10).await;
         assert_eq!(from.name, "from");
         assert_eq!(from.create_disposition, CreateDisposition::FileOpen);
+        assert_eq!(from.create_options, 0x0020_0040);
+        let request = server.next().await;
+        assert_eq!(control(&request), (0x0014_0078, OPEN));
+        request
+    }
+
+    /// The same, with the key given and the target created as `FILE`. Expects
+    /// the request for the first part.
+    async fn copying(server: &mut Server) -> super::super::scripted::Request {
+        let key = keyed(server).await;
+        server.controlled_with(&key, vec![7; 28]).await;
         let to = server.opened(FILE).await;
         assert_eq!(to.name, "to");
         assert_eq!(to.create_disposition, CreateDisposition::FileCreate);
-        for asked in [from, to] {
-            assert_eq!(asked.create_options, 0x0020_0040);
-        }
+        assert_eq!(to.create_options, 0x0020_0040);
         let request = server.next().await;
-        assert_eq!(control(&request), (0x0014_0078, OPEN));
+        assert_eq!(control(&request), (0x0014_40F2, FILE));
         request
     }
 
@@ -1154,10 +1104,7 @@ mod tests {
         let (engine, mut server) = connected(Script::default()).await;
         let (from, to) = (path("from"), path("to"));
         let (copied, ()) = tokio::join!(engine.server_copy(&from, &to), async {
-            let key = copying(&mut server).await;
-            server.controlled_with(&key, vec![7; 28]).await;
-            let request = server.next().await;
-            assert_eq!(control(&request), (0x0014_40F2, FILE));
+            let request = copying(&mut server).await;
             // One part, all of it, ten bytes.
             let done = [1u32, 0, 10].map(u32::to_le_bytes).concat();
             server.controlled_with(&request, done).await;
@@ -1178,11 +1125,20 @@ mod tests {
         let (engine, mut server) = connected(Script::default()).await;
         let (from, to) = (path("from"), path("to"));
         let (copied, ()) = tokio::join!(engine.server_copy(&from, &to), async {
-            let key = copying(&mut server).await;
+            let key = keyed(&mut server).await;
             server.refuse(&key, NtStatus::NOT_SUPPORTED).await;
+            assert_eq!(server.closed().await, OPEN);
+        });
+        assert_eq!(copied, Err(ShareError::CopyUnsupported));
+
+        // One that only says so once the file is there. The file goes through
+        // its own handle, so nothing else that has the name can.
+        let (copied, ()) = tokio::join!(engine.server_copy(&from, &to), async {
+            let request = copying(&mut server).await;
+            server.refuse(&request, NtStatus::NOT_SUPPORTED).await;
+            assert_eq!(server.set().await, (13, vec![1]));
             assert_eq!(server.closed().await, FILE);
             assert_eq!(server.closed().await, OPEN);
-            assert_eq!(server.removed().await.name, "to");
         });
         assert_eq!(copied, Err(ShareError::CopyUnsupported));
     }
@@ -1216,7 +1172,8 @@ mod tests {
             ),
         ] {
             let (copied, ()) = tokio::join!(engine.server_copy(&from, &to), async {
-                server.opened_with(OPEN, 10).await;
+                let key = keyed(&mut server).await;
+                server.controlled_with(&key, vec![7; 28]).await;
                 assert_eq!(refused(&mut server, status).await.name, "to");
                 assert_eq!(server.stated(attributes).await, "to");
                 assert_eq!(server.closed().await, OPEN);

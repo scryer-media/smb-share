@@ -2,6 +2,7 @@
 //! protocol library.
 
 mod convert;
+mod copy;
 mod framing;
 mod ops;
 #[cfg(test)]

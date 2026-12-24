@@ -46,6 +46,8 @@ const PARTS: usize = 32;
 /// is asked to put them.
 const WRITE_DATA_OFFSET: u16 = 0x70;
 const READ_DATA_OFFSET: u8 = 0x50;
+/// FileDispositionInformation
+const DISPOSITION_INFORMATION: u8 = 13;
 /// FileAllocationInformation
 const ALLOCATION_INFORMATION: u8 = 19;
 /// FileEndOfFileInformation
@@ -412,7 +414,7 @@ impl OpenFile {
         facts(&found.output_buffer, volume).ok_or(ShareError::Malformed)
     }
 
-    async fn len(&self) -> Result<u64, ShareError> {
+    pub(super) async fn len(&self) -> Result<u64, ShareError> {
         let request = QueryInfoRequest {
             info_type: InfoType::File,
             file_info_class: STANDARD_INFORMATION,
@@ -425,6 +427,23 @@ impl OpenFile {
         let reply = self.engine.ask(Command::QueryInfo, &request, 1).await?;
         let found: QueryInfoResponse = self.engine.answer(Command::QueryInfo, &reply)?;
         end_of_file(&found.output_buffer).ok_or(ShareError::Malformed)
+    }
+
+    /// Has the server remove the file when it is closed, whatever its name is
+    /// by now. The file must be open for deleting.
+    pub(super) async fn mark_removed(&self) -> Result<(), ShareError> {
+        let request = SetInfoRequest {
+            info_type: InfoType::File,
+            file_info_class: DISPOSITION_INFORMATION,
+            additional_information: 0,
+            file_id: self.id,
+            buffer: vec![1],
+        };
+        let reply = self.engine.ask(Command::SetInfo, &request, 1).await?;
+        match reply.header.status {
+            NtStatus::SUCCESS => Ok(()),
+            refused => Err(convert::status(Command::SetInfo, refused)),
+        }
     }
 
     pub(super) async fn flush(&self) -> Result<(), ShareError> {

@@ -63,6 +63,12 @@ pub enum ShareError {
     LinksUnsupported,
     #[error("the server does not support copying on the server")]
     CopyUnsupported,
+    /// The source of a copy is not as long as it was when the copy started.
+    #[error("the source changed while it was being copied")]
+    SourceChanged,
+    /// A copy was to be finished with steps left.
+    #[error("only {copied} of {len} bytes were copied")]
+    CopyIncomplete { copied: u64, len: u64 },
     #[error("the two paths are on different volumes")]
     DifferentShare,
     #[error("the file is {size} bytes, over the limit of {cap}")]
@@ -134,6 +140,8 @@ impl ShareError {
             | Self::NameInvalid(_)
             | Self::LinksUnsupported
             | Self::CopyUnsupported
+            | Self::SourceChanged
+            | Self::CopyIncomplete { .. }
             | Self::DifferentShare
             | Self::TooLarge { .. }
             | Self::ShortWrite { .. }
@@ -174,6 +182,8 @@ impl ShareError {
             | Self::NameInvalid(_)
             | Self::LinksUnsupported
             | Self::CopyUnsupported
+            | Self::SourceChanged
+            | Self::CopyIncomplete { .. }
             | Self::DifferentShare
             | Self::TooLarge { .. }
             | Self::ShortWrite { .. }
@@ -278,6 +288,8 @@ mod tests {
             ShareError::NameInvalid(NameRefused::Empty),
             ShareError::LinksUnsupported,
             ShareError::CopyUnsupported,
+            ShareError::SourceChanged,
+            ShareError::CopyIncomplete { copied: 1, len: 2 },
             ShareError::DifferentShare,
             ShareError::TooLarge { size: 2, cap: 1 },
             ShareError::ShortWrite { sent: 2, wrote: 1 },

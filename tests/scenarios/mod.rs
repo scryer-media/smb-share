@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use smb_share::{
-    Checkpoint, Entry, EntryKind, NamePolicy, NameRefused, Placement, Prefer, ResumeRefusal, Share,
-    ShareError, ShareName, SharePath, SparseFiles, UploadOptions, Verify, WorkHandle, WorkOpen,
+    Checkpoint, CopyAbort, Entry, EntryKind, NamePolicy, NameRefused, Placement, Prefer,
+    ResumeRefusal, Share, ShareError, ShareName, SharePath, SparseFiles, UploadOptions, Verify,
+    WorkHandle, WorkOpen,
 };
 use tokio::task::JoinSet;
 
@@ -495,6 +496,143 @@ pub async fn server_copy_makes_another_file(share: &Share, dir: &SharePath) {
         Err(ShareError::NotFound)
     );
     assert_eq!(names(share, dir).await, ["from", "taken", "to"]);
+}
+
+/// Waits until nothing has the name.
+pub async fn gone(share: &Share, file: &SharePath) {
+    loop {
+        match share.stat(file).await {
+            Err(ShareError::NotFound) => return,
+            Ok(_) | Err(ShareError::InUse) => tokio::task::yield_now().await,
+            Err(error) => panic!("cannot ask about {file}: {error}"),
+        }
+    }
+}
+
+pub async fn a_copy_is_made_in_steps(share: &Share, dir: &SharePath) {
+    let (from, to) = (at(dir, "from"), at(dir, "to"));
+    let bytes = pattern(2_500_000, 6);
+    let mut upload = share.upload(&from, PLAIN).await.expect("start");
+    upload.write(&bytes).await.expect("write");
+    upload.finish().await.expect("finish");
+
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    assert_eq!((copy.len(), copy.copied()), (2_500_000, 0));
+    assert_eq!(share.stat(&to).await.expect("stat").size, 0);
+    copy.set_step_bytes(1_000_000);
+    let mut before = 0;
+    loop {
+        let step = copy.step().await.expect("step");
+        assert!(step.copied > before && step.copied - before <= 1_000_000);
+        assert_eq!(step.complete, step.copied == 2_500_000);
+        before = step.copied;
+        if step.complete {
+            break;
+        }
+    }
+    assert_eq!(copy.finish().await, Ok(2_500_000));
+    assert_eq!(read_all(share, &to).await, bytes);
+    assert_eq!(names(share, dir).await, ["from", "to"]);
+}
+
+pub async fn an_empty_file_is_copied_without_a_step(share: &Share, dir: &SharePath) {
+    let (from, to) = (at(dir, "from"), at(dir, "to"));
+    share.write_small(&from, b"").await.expect("write");
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    assert!(copy.is_complete());
+    let step = copy.step().await.expect("step");
+    assert_eq!((step.copied, step.complete), (0, true));
+    assert_eq!(copy.finish().await, Ok(0));
+    assert_eq!(read_all(share, &to).await, b"");
+}
+
+pub async fn a_stepped_copy_never_takes_a_name(share: &Share, dir: &SharePath) {
+    let (from, taken) = (at(dir, "from"), at(dir, "taken"));
+    share.write_small(&from, b"new").await.expect("write");
+    share.write_small(&taken, b"old").await.expect("write");
+    share.create_dir(&at(dir, "folder")).await.expect("create");
+    for (from, to, expected) in [
+        (&from, &taken, ShareError::AlreadyExists),
+        (&from, &at(dir, "folder"), ShareError::AlreadyExists),
+        (&at(dir, "folder"), &at(dir, "x"), ShareError::IsADirectory),
+        (&at(dir, "none"), &at(dir, "x"), ShareError::NotFound),
+    ] {
+        let refused = share.start_server_copy(from, to).await.err();
+        assert_eq!(refused, Some(expected));
+    }
+    assert_eq!(read_all(share, &taken).await, b"old");
+    assert_eq!(names(share, dir).await, ["folder", "from", "taken"]);
+}
+
+/// The partial file is moved away, and another put under its name.
+pub async fn an_aborted_copy_removes_only_its_own_file(share: &Share, dir: &SharePath) {
+    let (from, to, moved) = (at(dir, "from"), at(dir, "to"), at(dir, "moved"));
+    share
+        .write_small(&from, b"0123456789")
+        .await
+        .expect("write");
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    copy.set_step_bytes(4);
+    copy.step().await.expect("step");
+    share.rename_no_replace(&to, &moved).await.expect("rename");
+    share.write_small(&to, b"another").await.expect("write");
+    assert_eq!(copy.abort().await, CopyAbort::Removed);
+    assert_eq!(names(share, dir).await, ["from", "to"]);
+    assert_eq!(read_all(share, &to).await, b"another");
+    assert_eq!(read_all(share, &from).await, b"0123456789");
+}
+
+pub async fn a_dropped_copy_leaves_nothing(share: &Share, dir: &SharePath) {
+    let (from, to) = (at(dir, "from"), at(dir, "to"));
+    share
+        .write_small(&from, b"0123456789")
+        .await
+        .expect("write");
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    copy.set_step_bytes(4);
+    copy.step().await.expect("step");
+    drop(copy);
+    gone(share, &to).await;
+    assert_eq!(names(share, dir).await, ["from"]);
+    assert_eq!(read_all(share, &from).await, b"0123456789");
+}
+
+pub async fn a_source_that_changes_length_is_noticed(share: &Share, dir: &SharePath) {
+    let (from, to) = (at(dir, "from"), at(dir, "to"));
+    share
+        .write_small(&from, b"0123456789")
+        .await
+        .expect("write");
+
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    copy.set_step_bytes(4);
+    copy.step().await.expect("step");
+    let source = work(share, &from, WorkOpen::Existing).await;
+    source.set_len(5).await.expect("cut");
+    assert_eq!(copy.step().await, Err(ShareError::SourceChanged));
+    assert_eq!(copy.copied(), 4);
+    assert_eq!(copy.abort().await, CopyAbort::Removed);
+
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    assert!(copy.step().await.expect("step").complete);
+    source.write_at(5, b"more").await.expect("write");
+    assert_eq!(copy.finish().await, Err(ShareError::SourceChanged));
+    source.close().await.expect("close");
+    assert_eq!(names(share, dir).await, ["from"]);
+}
+
+pub async fn a_copy_with_steps_left_is_not_finished(share: &Share, dir: &SharePath) {
+    let (from, to) = (at(dir, "from"), at(dir, "to"));
+    share
+        .write_small(&from, b"0123456789")
+        .await
+        .expect("write");
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    copy.set_step_bytes(4);
+    copy.step().await.expect("step");
+    let refused = ShareError::CopyIncomplete { copied: 4, len: 10 };
+    assert_eq!(copy.finish().await, Err(refused));
+    assert_eq!(names(share, dir).await, ["from"]);
 }
 
 pub async fn place_does_what_was_preferred(share: &Share, dir: &SharePath) {
@@ -1335,6 +1473,10 @@ pub async fn every_call_says_the_connection_is_lost(share: &Share, dir: &SharePa
     assert_eq!(share.rename_replace(&a, &b).await.err(), Some(lost.clone()));
     assert_eq!(share.hard_link(&a, &b).await.err(), Some(lost.clone()));
     assert_eq!(share.server_copy(&a, &b).await.err(), Some(lost.clone()));
+    assert_eq!(
+        share.start_server_copy(&a, &b).await.err(),
+        Some(lost.clone())
+    );
     for prefer in [Prefer::Link, Prefer::Rename, Prefer::Copy] {
         assert_eq!(share.place(&a, &b, prefer).await.err(), Some(lost.clone()));
     }

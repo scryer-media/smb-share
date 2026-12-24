@@ -12,6 +12,8 @@ const QUOTA_EXCEEDED: NtStatus = NtStatus(0xC000_0044);
 const DISK_QUOTA_EXCEEDED: NtStatus = NtStatus(0xC000_0802);
 /// STATUS_NOT_SAME_DEVICE
 const NOT_SAME_DEVICE: NtStatus = NtStatus(0xC000_00D4);
+/// STATUS_INVALID_VIEW_SIZE
+const INVALID_VIEW_SIZE: NtStatus = NtStatus(0xC000_001F);
 
 pub(super) fn error(error: Error) -> ShareError {
     match error {
@@ -181,6 +183,18 @@ pub(super) fn copy_error(error: Error) -> ShareError {
     }
 }
 
+/// What a failed part of a server copy means. Only parts the source had when
+/// it was opened are asked for, so one past its end says that it was cut.
+pub(super) fn chunk_error(error: Error) -> ShareError {
+    match error {
+        Error::Protocol {
+            status: NtStatus::END_OF_FILE | INVALID_VIEW_SIZE,
+            command: _,
+        } => ShareError::SourceChanged,
+        other => copy_error(other),
+    }
+}
+
 fn command(command: WireCommand) -> Command {
     match command {
         WireCommand::Negotiate => Command::Negotiate,
@@ -320,6 +334,24 @@ mod tests {
             (QUOTA_EXCEEDED, ShareError::QuotaExceeded),
         ] {
             assert_eq!(reserve_status(status), meaning);
+        }
+    }
+
+    #[test]
+    fn a_part_past_the_end_means_the_source_changed() {
+        let answered = |number| Error::Protocol {
+            status: NtStatus(number),
+            command: WireCommand::Ioctl,
+        };
+        for number in [0xC000_0011, 0xC000_001F] {
+            assert_eq!(chunk_error(answered(number)), ShareError::SourceChanged);
+        }
+        for (number, meaning) in [
+            (0xC000_00BB, ShareError::CopyUnsupported),
+            (0xC000_007F, ShareError::NoRoom),
+            (0xC000_0022, ShareError::AccessDenied),
+        ] {
+            assert_eq!(chunk_error(answered(number)), meaning);
         }
     }
 

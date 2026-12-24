@@ -8,10 +8,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 
 use super::{
-    Capabilities, Dialect, Engine, EngineRead, EngineWork, EngineWrite, Entry, EntryKind,
-    FileFacts, FileIdentity, ListCursor, ListSource, Protection, SignIn, Space, SparseFiles,
+    Capabilities, Dialect, Engine, EngineCopy, EngineRead, EngineWork, EngineWrite, Entry,
+    EntryKind, FileFacts, FileIdentity, ListCursor, ListSource, Protection, SignIn, Space,
+    SparseFiles,
 };
-use crate::error::{ResumeRefusal, ShareError};
+use crate::copy::{CopyAbort, ServerCopy};
+use crate::error::{ResumeRefusal, ShareError, VerifyFailure};
 use crate::path::{NameRefused, ShareName, SharePath};
 use crate::share::Share;
 use crate::work::WorkOpen;
@@ -63,6 +65,8 @@ impl MemoryShare {
                 last_connection: 0,
                 links: true,
                 copies: true,
+                copy_batch: ServerCopy::MAX_STEP_BYTES,
+                copy_fault: None,
                 sparse: true,
                 reserves: true,
                 fail_next_write: None,
@@ -130,9 +134,38 @@ impl MemoryShare {
         lock(&self.state).links = supported;
     }
 
-    /// Whether the share copies files itself. On at first.
+    /// Whether the share copies files itself. On at first. Turned off while a
+    /// [`ServerCopy`] is under way, its next step answers `CopyUnsupported`.
     pub fn set_copy_supported(&self, supported: bool) {
         lock(&self.state).copies = supported;
+    }
+
+    /// The most bytes one step of a [`ServerCopy`] copies, whatever it asks for. 0 is taken as 1.
+    pub fn set_copy_batch(&self, bytes: u32) {
+        lock(&self.state).copy_batch = bytes.max(1);
+    }
+
+    /// The `nth` step of a [`ServerCopy`] from now on copies nothing and answers `error`; 1 is the
+    /// next. The steps of all copies count, and only the last of this and the two calls below is
+    /// in force.
+    pub fn fail_copy_step(&self, nth: u32, error: ShareError) {
+        self.set_copy_fault(nth, CopyFault::Fail(error));
+    }
+
+    /// Drops the connection as the `nth` step of a [`ServerCopy`] from now on starts, which copies
+    /// nothing.
+    pub fn lose_connection_before_copy_step(&self, nth: u32) {
+        self.set_copy_fault(nth, CopyFault::LoseBefore);
+    }
+
+    /// Drops the connection once the `nth` step of a [`ServerCopy`] from now on is copied, before
+    /// it is answered.
+    pub fn lose_connection_after_copy_step(&self, nth: u32) {
+        self.set_copy_fault(nth, CopyFault::LoseAfter);
+    }
+
+    fn set_copy_fault(&self, nth: u32, fault: CopyFault) {
+        lock(&self.state).copy_fault = Some((nth.max(1), fault));
     }
 
     /// Whether the share has sparse files, which its capabilities say too. On at first.
@@ -259,6 +292,12 @@ struct DropPlan {
     tail: u64,
 }
 
+enum CopyFault {
+    Fail(ShareError),
+    LoseBefore,
+    LoseAfter,
+}
+
 struct Child {
     name: ShareName,
     node: u64,
@@ -279,12 +318,15 @@ enum Writer {
     /// Bytes at any position. `flushed` is the whole file at the last flush, or when it was
     /// opened.
     Work { connection: u64, flushed: Vec<u8> },
+    /// The share itself, for a copy. A lost connection takes nothing back.
+    Copy { connection: u64 },
 }
 
 impl Writer {
     fn connection(&self) -> u64 {
         match self {
             Self::Upload { connection }
+            | Self::Copy { connection }
             | Self::Work {
                 connection,
                 flushed: _,
@@ -329,6 +371,7 @@ struct Node {
 }
 
 /// Where a name is, or would go: the folder and the folded name.
+#[derive(Clone)]
 struct Slot {
     dir: u64,
     key: String,
@@ -345,6 +388,9 @@ struct State {
     last_connection: u64,
     links: bool,
     copies: bool,
+    copy_batch: u32,
+    /// How many steps from now, and what happens then.
+    copy_fault: Option<(u32, CopyFault)>,
     sparse: bool,
     reserves: bool,
     fail_next_write: Option<ShareError>,
@@ -410,7 +456,7 @@ impl State {
         let file = self.file(id)?;
         match file.writer {
             Some(Writer::Upload { .. }) => Err(ShareError::InUse),
-            Some(Writer::Work { .. }) | None => Ok(file),
+            Some(Writer::Work { .. } | Writer::Copy { .. }) | None => Ok(file),
         }
     }
 
@@ -664,7 +710,9 @@ impl State {
                 && file.is_written_by(connection)
             {
                 self.free += len_of(&file.bytes);
+                let mut tail = tail;
                 match file.writer.take() {
+                    Some(Writer::Copy { .. }) => tail = 0,
                     Some(Writer::Work { flushed, .. }) => file.bytes = flushed,
                     Some(Writer::Upload { .. }) | None => {
                         file.bytes.truncate(index(file.durable));
@@ -696,25 +744,7 @@ impl State {
             Some(plan) => chunk.get(..index(plan.bytes)).unwrap_or(chunk),
             None => chunk,
         };
-        let end = if stored.is_empty() {
-            0
-        } else {
-            offset + len_of(stored)
-        };
-        let growth = end.saturating_sub(len_of(&self.file(id)?.bytes));
-        if growth > self.free {
-            return Err(ShareError::NoRoom);
-        }
-        let modified = self.now();
-        self.node_mut(id)?.modified = modified;
-        let file = self.file_mut(id)?;
-        if index(end) > file.bytes.len() {
-            file.bytes.resize(index(end), 0);
-        }
-        if let Some(target) = file.bytes.get_mut(index(offset)..index(end)) {
-            target.copy_from_slice(stored);
-        }
-        self.free -= growth;
+        self.store(id, offset, stored)?;
 
         let whole = stored.len() == chunk.len();
         if let Some(plan) = &mut self.drop_plan {
@@ -729,6 +759,110 @@ impl State {
             Ok(())
         } else {
             Err(ShareError::ConnectionLost)
+        }
+    }
+
+    /// Stores `bytes` at `offset`, or nothing when there is no room for them.
+    fn store(&mut self, id: u64, offset: u64, bytes: &[u8]) -> Result<(), ShareError> {
+        let end = if bytes.is_empty() {
+            0
+        } else {
+            offset + len_of(bytes)
+        };
+        let growth = end.saturating_sub(len_of(&self.file(id)?.bytes));
+        if growth > self.free {
+            return Err(ShareError::NoRoom);
+        }
+        let modified = self.now();
+        self.node_mut(id)?.modified = modified;
+        let file = self.file_mut(id)?;
+        if index(end) > file.bytes.len() {
+            file.bytes.resize(index(end), 0);
+        }
+        if let Some(target) = file.bytes.get_mut(index(offset)..index(end)) {
+            target.copy_from_slice(bytes);
+        }
+        self.free -= growth;
+        Ok(())
+    }
+
+    /// The source of a copy and the slot of its target, checked in the order a server is asked.
+    fn copy_ends(&self, from: &SharePath, to: &SharePath) -> Result<(u64, Slot), ShareError> {
+        let id = self.not_a_link(self.find(from)?)?;
+        self.readable_file(id)?;
+        if !self.copies {
+            return Err(ShareError::CopyUnsupported);
+        }
+        Ok((id, self.vacant_of_links(to)?))
+    }
+
+    /// Copies the bytes from `at` on, no more than `most`, to the same place in another file.
+    /// Returns where they end.
+    fn copy_step(
+        &mut self,
+        connection: u64,
+        (source, target): (u64, u64),
+        at: u64,
+        most: u64,
+    ) -> Result<u64, ShareError> {
+        let fault = match self.copy_fault.take() {
+            Some((nth, fault)) if nth > 1 => {
+                self.copy_fault = Some((nth - 1, fault));
+                None
+            }
+            due => due.map(|(_, fault)| fault),
+        };
+        let lost = match fault {
+            Some(CopyFault::Fail(error)) => return Err(error),
+            Some(CopyFault::LoseBefore) => {
+                self.lose(connection, 0);
+                return Err(ShareError::ConnectionLost);
+            }
+            Some(CopyFault::LoseAfter) => true,
+            None => false,
+        };
+        if !self.copies {
+            return Err(ShareError::CopyUnsupported);
+        }
+        let end = at + most.min(u64::from(self.copy_batch));
+        let part = self
+            .file(source)?
+            .bytes
+            .get(index(at)..index(end))
+            .ok_or(ShareError::SourceChanged)?
+            .to_vec();
+        self.store(target, at, &part)?;
+        if lost {
+            self.lose(connection, 0);
+            return Err(ShareError::ConnectionLost);
+        }
+        Ok(end)
+    }
+
+    /// Takes one name of this very file away: `first` when it still has it, or the one it was
+    /// moved to. A file that has no name left is gone already.
+    fn remove_own(&mut self, id: u64, first: &Slot) -> Result<(), ShareError> {
+        if self.node(id)?.read_only {
+            return Err(ShareError::ReadOnly);
+        }
+        let own = if self.at(first).is_ok_and(|at| at == Some(id)) {
+            Some((first.dir, first.key.clone()))
+        } else {
+            self.nodes.iter().find_map(|(&dir, node)| match &node.body {
+                Body::Dir(children) => children
+                    .iter()
+                    .find(|(_, child)| child.node == id)
+                    .map(|(key, _)| (dir, key.clone())),
+                Body::File(_) | Body::Link(_) => None,
+            })
+        };
+        match own {
+            Some((dir, key)) => self.unlink(&Slot {
+                dir,
+                key,
+                name: first.name.clone(),
+            }),
+            None => Ok(()),
         }
     }
 
@@ -931,13 +1065,8 @@ impl Engine for MemoryEngine {
 
     async fn server_copy(&self, from: &SharePath, to: &SharePath) -> Result<u64, ShareError> {
         let mut state = self.0.state()?;
-        let id = state.not_a_link(state.find(from)?)?;
-        state.file(id)?;
-        let slot = state.vacant_of_links(to)?;
+        let (id, slot) = state.copy_ends(from, to)?;
         let bytes = state.readable_file(id)?.bytes.clone();
-        if !state.copies {
-            return Err(ShareError::CopyUnsupported);
-        }
         let size = len_of(&bytes);
         if size > state.free {
             return Err(ShareError::NoRoom);
@@ -952,6 +1081,33 @@ impl Engine for MemoryEngine {
         )?;
         state.free -= size;
         Ok(size)
+    }
+
+    async fn start_copy(
+        &self,
+        from: &SharePath,
+        to: &SharePath,
+    ) -> Result<Box<dyn EngineCopy>, ShareError> {
+        let mut state = self.0.state()?;
+        let (source, slot) = state.copy_ends(from, to)?;
+        let len = len_of(&state.file(source)?.bytes);
+        let target = state.create(
+            slot.clone(),
+            Body::File(FileBody {
+                writer: Some(Writer::Copy {
+                    connection: self.0.connection,
+                }),
+                ..FileBody::empty()
+            }),
+        )?;
+        Ok(Box::new(MemoryCopy {
+            source: self.0.hold(&mut state, source)?,
+            target: self.0.hold(&mut state, target)?,
+            slot,
+            len,
+            copied: 0,
+            settled: false,
+        }))
     }
 
     async fn set_modified(&self, path: &SharePath, at: SystemTime) -> Result<(), ShareError> {
@@ -1224,6 +1380,112 @@ impl EngineWrite for MemoryWrite {
     }
 
     async fn abort(self: Box<Self>) {}
+}
+
+struct MemoryCopy {
+    source: Handle,
+    target: Handle,
+    /// Where the target was created.
+    slot: Slot,
+    len: u64,
+    copied: u64,
+    /// Whether the target was kept or removed already.
+    settled: bool,
+}
+
+impl MemoryCopy {
+    fn check(&self, state: &State) -> Result<(), ShareError> {
+        if self.copied < self.len {
+            return Err(ShareError::CopyIncomplete {
+                copied: self.copied,
+                len: self.len,
+            });
+        }
+        if len_of(&state.file(self.source.node)?.bytes) != self.len {
+            return Err(ShareError::SourceChanged);
+        }
+        let found = len_of(&state.file(self.target.node)?.bytes);
+        if found != self.len {
+            return Err(ShareError::VerifyFailed(VerifyFailure::SizeDiffers {
+                wrote: self.len,
+                found,
+            }));
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self) -> CopyAbort {
+        self.settled = true;
+        match self.target.link.state() {
+            Ok(mut state) => match state.remove_own(self.target.node, &self.slot) {
+                Ok(()) => CopyAbort::Removed,
+                Err(error) => CopyAbort::Kept(error),
+            },
+            Err(error) => CopyAbort::Unconfirmed(error),
+        }
+    }
+}
+
+impl Drop for MemoryCopy {
+    /// Removes the target unless it was settled, and opens it to other writers again.
+    fn drop(&mut self) {
+        if !self.settled {
+            let _ = self.remove();
+        }
+        let mut state = lock(&self.target.link.state);
+        if let Ok(file) = state.file_mut(self.target.node)
+            && file.is_written_by(self.target.link.connection)
+        {
+            file.writer = None;
+        }
+    }
+}
+
+#[async_trait]
+impl EngineCopy for MemoryCopy {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn copied(&self) -> u64 {
+        self.copied
+    }
+
+    async fn step(&mut self, most: u32) -> Result<(), ShareError> {
+        let left = self.len - self.copied;
+        if left == 0 {
+            return Ok(());
+        }
+        self.copied = self.target.link.state()?.copy_step(
+            self.target.link.connection,
+            (self.source.node, self.target.node),
+            self.copied,
+            left.min(u64::from(most)),
+        )?;
+        Ok(())
+    }
+
+    async fn finish(mut self: Box<Self>) -> Result<u64, ShareError> {
+        let checked = self.target.link.state().and_then(|mut state| {
+            self.check(&state)?;
+            state.file_mut(self.target.node)?.durable = self.len;
+            Ok(())
+        });
+        match checked {
+            Ok(()) => {
+                self.settled = true;
+                Ok(self.len)
+            }
+            Err(error) => {
+                let _ = self.remove();
+                Err(error)
+            }
+        }
+    }
+
+    async fn abort(mut self: Box<Self>) -> CopyAbort {
+        self.remove()
+    }
 }
 
 struct MemoryWork {

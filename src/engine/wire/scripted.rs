@@ -571,6 +571,22 @@ impl Server {
         self.answer(to, &body).await;
     }
 
+    /// Refuses a part of a copy as more than the server takes at once: at most
+    /// this many pieces, bytes in a piece, and bytes together.
+    pub(super) async fn limited(&mut self, to: &Request, limits: [u32; 3]) {
+        let Asked::Ioctl(asked) = &to.asked else {
+            panic!("not a control request");
+        };
+        let body = IoctlResponse {
+            ctl_code: asked.ctl_code,
+            file_id: asked.file_id,
+            flags: 0,
+            output_data: limits.map(u32::to_le_bytes).concat(),
+        };
+        self.reply(&to.header, NtStatus::INVALID_PARAMETER, &body)
+            .await;
+    }
+
     pub(super) async fn resized(&mut self, to: &Request) {
         self.answer(to, &SetInfoResponse).await;
     }

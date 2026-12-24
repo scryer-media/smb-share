@@ -5,6 +5,7 @@ use std::time::SystemTime;
 
 use tokio::sync::Mutex;
 
+use crate::copy::ServerCopy;
 use crate::dial::ShareDial;
 use crate::engine::{
     Capabilities, Engine, EngineRead, Entry, EntryKind, FileFacts, ListCursor, Space, wire,
@@ -234,6 +235,27 @@ impl Share {
     /// cancel: safe. The copy still runs to its end on the server.
     pub async fn server_copy(&self, from: &SharePath, to: &SharePath) -> Result<u64, ShareError> {
         self.engine.server_copy(from, to).await
+    }
+
+    /// Starts a copy that the server makes and the caller drives, one bounded
+    /// [`step`](ServerCopy::step) at a time. Opens the source and creates
+    /// `to`, empty; copies nothing yet.
+    ///
+    /// `NotFound` when the source is missing. `AlreadyExists` when anything has
+    /// the name `to`, which the server decides as it creates the file, so
+    /// nothing is ever overwritten or cut. `IsALink` when either name is a
+    /// link's. `CopyUnsupported` when the server does not copy files, which it
+    /// is asked before `to` is created. A server that only says so to the first
+    /// step answers it there.
+    ///
+    /// cancel: safe. A file it created is removed as when a [`ServerCopy`] is
+    /// dropped.
+    pub async fn start_server_copy(
+        &self,
+        from: &SharePath,
+        to: &SharePath,
+    ) -> Result<ServerCopy, ShareError> {
+        Ok(ServerCopy::new(self.engine.start_copy(from, to).await?))
     }
 
     /// Puts a file under a new name the preferred way. Never overwrites `to`.
