@@ -30,8 +30,9 @@ use scenarios::{
     read_all, released, resume_and_finish, upload_to_checkpoint,
 };
 use smb_share::{
-    ConnectOptions, CopyAbort, Credentials, DialRefused, Dialect, EntryKind, Protection, Share,
-    ShareDial, ShareError, SharePath, ShareTarget, SignIn, Stream, WorkOpen,
+    ConnectOptions, CopyAbort, Credentials, DialRefused, Dialect, EntryKind, Protection,
+    ProtectionCause, Share, ShareDial, ShareError, SharePath, ShareTarget, SignIn, SlowSigning,
+    Stream, WorkOpen,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -120,11 +121,25 @@ fn anonymous() -> Anonymous {
     }
 }
 
-/// Whether a connection is encrypted when the crate does not insist on it.
+/// Whether the server encrypts a connection that does not ask for it.
 fn encrypted() -> bool {
     match encryption() {
         Encryption::Off | Encryption::Offered => false,
         Encryption::Always => true,
+    }
+}
+
+/// What a connection has that insists on nothing. No server of the rig has
+/// fast signing.
+fn by_default() -> (Protection, ProtectionCause) {
+    match encryption() {
+        Encryption::Always => (Protection::Encrypted, ProtectionCause::ServerRequired),
+        Encryption::Offered if dialect() == Dialect::Smb3_1_1 => {
+            (Protection::Encrypted, ProtectionCause::SlowSigning)
+        }
+        Encryption::Offered | Encryption::Off => {
+            (Protection::Signed, ProtectionCause::NothingMoreAsked)
+        }
     }
 }
 
@@ -144,6 +159,7 @@ fn target(share: &str) -> ShareTarget {
 fn options(require_encryption: bool) -> ConnectOptions {
     ConnectOptions {
         require_encryption,
+        slow_signing: SlowSigning::default(),
         max_frame_bytes: 16 * 1024 * 1024,
     }
 }
@@ -308,14 +324,13 @@ async fn connect_with_switch() -> (Share, Arc<Switch>) {
 async fn connect_as(
     share: &str,
     credentials: Credentials,
-    require_encryption: bool,
+    options: ConnectOptions,
 ) -> Result<(Share, Sent), ShareError> {
     let sent = Sent::default();
     let dial = Dial {
         switch: Arc::default(),
         sent: Some(Arc::clone(&sent)),
     };
-    let options = options(require_encryption);
     let share = Share::connect(Arc::new(dial), target(share), credentials, options).await?;
     Ok((share, sent))
 }
@@ -618,7 +633,7 @@ async fn a_dropped_call_leaves_the_share_correct_or_lost() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the Samba rig"]
 async fn the_connection_is_what_the_server_was_set_to() {
-    let (share, sent) = connect_as(SHARE, credentials(), encrypted())
+    let (share, sent) = connect_as(SHARE, credentials(), options(encrypted()))
         .await
         .expect("connect");
     let capabilities = share.capabilities();
@@ -626,14 +641,15 @@ async fn the_connection_is_what_the_server_was_set_to() {
     let protection = protection(&sent);
     println!("CONNECTION {capabilities:?} {protection:?}");
     assert_eq!(capabilities.dialect, dialect());
-    assert_eq!(capabilities.encrypted, encrypted());
-    let expected = if encrypted() {
-        Protection::Encrypted
+    let (expected, cause) = if encrypted() {
+        (Protection::Encrypted, ProtectionCause::CallerRequired)
     } else {
-        Protection::Signed
+        by_default()
     };
     assert_eq!(protection, expected);
     assert_eq!(capabilities.protection, expected);
+    assert_eq!(capabilities.protection_cause, cause);
+    assert_eq!(capabilities.encrypted, expected == Protection::Encrypted);
     assert_eq!(capabilities.sign_in, SignIn::Named);
     assert!(capabilities.max_write >= 65_536);
     assert!(capabilities.max_read >= 65_536);
@@ -643,8 +659,8 @@ async fn the_connection_is_what_the_server_was_set_to() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the Samba rig"]
 async fn encryption_is_had_or_refused() {
-    let connect = async |require_encryption| {
-        let (share, sent) = connect_as(SHARE, credentials(), require_encryption).await?;
+    let connect = async |options| {
+        let (share, sent) = connect_as(SHARE, credentials(), options).await?;
         share.free_space().await?;
         let protection = protection(&sent);
         assert_eq!(share.capabilities().protection, protection);
@@ -652,25 +668,30 @@ async fn encryption_is_had_or_refused() {
             share.capabilities().encrypted,
             protection == Protection::Encrypted
         );
-        Ok::<_, ShareError>(protection)
+        Ok::<_, ShareError>((protection, share.capabilities().protection_cause))
     };
-    let (asked, unasked) = (connect(true).await, connect(false).await);
+    let signing = ConnectOptions {
+        slow_signing: SlowSigning::Sign,
+        ..options(false)
+    };
+    let (asked, unasked) = (connect(options(true)).await, connect(options(false)).await);
+    let declined = connect(signing).await;
     println!("CONNECTION encryption asked for: {asked:?}, not asked for: {unasked:?}");
+    println!("CONNECTION left to sign: {declined:?}");
     let can_encrypt = dialect() >= Dialect::Smb3_0;
-    let (expected_asked, expected_unasked) = match encryption() {
-        Encryption::Off => (
-            Err(ShareError::EncryptionUnavailable),
-            Ok(Protection::Signed),
-        ),
-        Encryption::Offered => (Ok(Protection::Encrypted), Ok(Protection::Signed)),
-        Encryption::Always if can_encrypt => (Ok(Protection::Encrypted), Ok(Protection::Encrypted)),
-        Encryption::Always => (
-            Err(ShareError::EncryptionUnavailable),
-            Err(ShareError::SessionRefused),
-        ),
+    let insisted = Ok((Protection::Encrypted, ProtectionCause::CallerRequired));
+    let signed = Ok((Protection::Signed, ProtectionCause::NothingMoreAsked));
+    let unavailable = Err(ShareError::EncryptionUnavailable);
+    let refused = Err(ShareError::SessionRefused);
+    let (expected_asked, expected_unasked, expected_declined) = match encryption() {
+        Encryption::Off => (unavailable, signed.clone(), signed),
+        Encryption::Offered => (insisted, Ok(by_default()), signed),
+        Encryption::Always if can_encrypt => (insisted, Ok(by_default()), Ok(by_default())),
+        Encryption::Always => (unavailable, refused.clone(), refused),
     };
     assert_eq!(asked, expected_asked);
     assert_eq!(unasked, expected_unasked);
+    assert_eq!(declined, expected_declined);
 }
 
 /// A guest has no key to sign or encrypt with, so nothing a guest sends is protected.
@@ -678,8 +699,9 @@ async fn encryption_is_had_or_refused() {
 #[ignore = "needs the Samba rig"]
 async fn guests_are_let_in_or_refused() {
     for (user, sign_in) in [("Guest", SignIn::Guest), ("", SignIn::Anonymous)] {
-        let connect =
-            async |encrypt| connect_as("public", Credentials::new(user, "", ""), encrypt).await;
+        let connect = async |encrypt| {
+            connect_as("public", Credentials::new(user, "", ""), options(encrypt)).await
+        };
         let answer = connect(false).await;
         if !guests() {
             let error = answer.map(drop).expect_err("a guest was let in");
@@ -702,6 +724,7 @@ async fn guests_are_let_in_or_refused() {
         println!("CONNECTION guest {user:?}: {capabilities:?} {protection:?}");
         assert_eq!(protection, Protection::Unprotected);
         assert_eq!(capabilities.protection, Protection::Unprotected);
+        assert_eq!(capabilities.protection_cause, ProtectionCause::NoKey);
         assert_eq!(capabilities.sign_in, sign_in);
         assert!(!capabilities.encrypted);
         assert_eq!(

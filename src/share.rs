@@ -24,6 +24,9 @@ use crate::work::{WorkHandle, WorkOpen};
 pub struct ConnectOptions {
     /// Refuse a connection that is not encrypted.
     pub require_encryption: bool,
+    /// What to do about a server whose signing is slow. Without effect where
+    /// `require_encryption` is set.
+    pub slow_signing: SlowSigning,
     /// The largest message taken or sent, in bytes. Values outside 1 MiB to
     /// 16 MiB are brought to the nearer end.
     pub max_frame_bytes: u32,
@@ -33,9 +36,29 @@ impl Default for ConnectOptions {
     fn default() -> Self {
         Self {
             require_encryption: false,
+            slow_signing: SlowSigning::default(),
             max_frame_bytes: 16 * 1024 * 1024,
         }
     }
+}
+
+/// What to do when a server that speaks SMB 3.1.1 signs only with one of the
+/// slow algorithms, AES-CMAC or HMAC-SHA256, and offers encryption with AES-GCM.
+///
+/// Encrypting with AES-GCM takes the client much less work than signing with
+/// either, and protects more. It moves the same kind of work to the server.
+///
+/// No other connection is changed by this. A server with AES-GMAC signs fast.
+/// SMB 3.0 and 3.0.2 encrypt with AES-CCM, which is no faster than signing. A
+/// guest or anonymous session has no key for either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SlowSigning {
+    /// Encrypt the connection. When the server then answers no encrypted
+    /// request, connect again and sign.
+    #[default]
+    EncryptInstead,
+    /// Sign.
+    Sign,
 }
 
 /// One share over one connection.
@@ -56,6 +79,10 @@ impl Share {
     }
 
     /// Dials, signs in and opens the share.
+    ///
+    /// Dials a second time only when a server offered the encryption that
+    /// [`SlowSigning::EncryptInstead`] asks for and then did not serve it. The
+    /// first connection is closed by then.
     ///
     /// cancel: safe. The connection is closed.
     pub async fn connect(

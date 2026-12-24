@@ -22,8 +22,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use async_trait::async_trait;
 use smb_share::{
     Checkpoint, ConnectOptions, Credentials, DialRefused, Entry, EntryKind, NamePolicy, Placement,
-    Prefer, Share, ShareDial, ShareError, SharePath, ShareTarget, Stream, Upload, UploadOptions,
-    Verify,
+    Prefer, Share, ShareDial, ShareError, SharePath, ShareTarget, SlowSigning, Stream, Upload,
+    UploadOptions, Verify,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -204,6 +204,7 @@ impl Server {
             self.credentials(),
             ConnectOptions {
                 require_encryption: self.encrypted,
+                slow_signing: SlowSigning::Sign,
                 ..ConnectOptions::default()
             },
         )
@@ -730,6 +731,7 @@ async fn small_frames(server: &Server, bytes: &[u8]) -> Checked {
         server.credentials(),
         ConnectOptions {
             require_encryption: server.encrypted,
+            slow_signing: SlowSigning::Sign,
             max_frame_bytes: MIB as u32,
         },
     )

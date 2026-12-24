@@ -25,6 +25,9 @@ const LEAST_CAP: u32 = 1024 * 1024;
 /// request is one packet.
 const JOINED: usize = 64 * 1024;
 
+/// How an encrypted message begins.
+const ENCRYPTED: &[u8] = b"\xFDSMB";
+
 /// The cap on a frame, inside what the protocol can carry.
 pub(super) fn frame_cap(asked: u32) -> u32 {
     asked.clamp(LEAST_CAP, HEADER_LIMIT)
@@ -45,24 +48,38 @@ impl FrameFault {
     }
 }
 
-/// What the server said about the session when it accepted the sign-in. The
-/// library acts on it and does not pass it on.
+/// What the server said about the session when it accepted the sign-in, and
+/// whether it encrypts. The library acts on both and does not pass them on.
 #[derive(Clone, Default)]
-pub(super) struct SessionAnswer(Arc<OnceLock<SessionFlags>>);
+pub(super) struct SessionAnswer(Arc<Seen>);
+
+#[derive(Default)]
+struct Seen {
+    flags: OnceLock<SessionFlags>,
+    encrypted: AtomicBool,
+}
 
 impl SessionAnswer {
-    /// Looks at each message until the one that accepts the sign-in.
+    /// Looks at each message until the one that accepts the sign-in, and at
+    /// the first bytes of those after it.
     fn see(&self, message: &[u8]) {
-        if self.0.get().is_none()
+        if message.starts_with(ENCRYPTED) {
+            self.0.encrypted.store(true, Ordering::Release);
+        } else if self.0.flags.get().is_none()
             && let Some(flags) = accepted(message)
         {
             // Only the receiver sets it, one message at a time.
-            let _ = self.0.set(flags);
+            let _ = self.0.flags.set(flags);
         }
     }
 
     pub(super) fn flags(&self) -> Option<SessionFlags> {
-        self.0.get().copied()
+        self.0.flags.get().copied()
+    }
+
+    /// Whether any message came encrypted.
+    pub(super) fn is_encrypted(&self) -> bool {
+        self.0.encrypted.load(Ordering::Acquire)
     }
 }
 

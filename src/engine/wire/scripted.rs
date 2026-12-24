@@ -1,5 +1,7 @@
 //! The server's end of a connection, for tests that decide each answer.
 
+mod keys;
+
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Mutex;
@@ -12,11 +14,11 @@ use smb2::msg::directory_info::{DirectoryInfoEntry, pack_entries};
 use smb2::msg::flush::FlushRequest;
 use smb2::msg::header::{ErrorResponse, Header};
 use smb2::msg::ioctl::{IoctlRequest, IoctlResponse};
-use smb2::msg::negotiate::NegotiateResponse;
+use smb2::msg::negotiate::{HASH_ALGORITHM_SHA512, NegotiateContext, NegotiateResponse};
 use smb2::msg::query_directory::{QueryDirectoryRequest, QueryDirectoryResponse};
 use smb2::msg::query_info::{InfoType, QueryInfoRequest, QueryInfoResponse};
 use smb2::msg::read::{ReadRequest, ReadResponse};
-use smb2::msg::session_setup::{SessionFlags, SessionSetupResponse};
+use smb2::msg::session_setup::{SessionFlags, SessionSetupRequest, SessionSetupResponse};
 use smb2::msg::set_info::{SetInfoRequest, SetInfoResponse};
 use smb2::msg::tree_connect::{ShareType, TreeConnectResponse};
 use smb2::msg::write::{WriteRequest, WriteResponse};
@@ -26,6 +28,7 @@ use smb2::types::status::NtStatus;
 use smb2::types::{Command, Dialect, FileId, OplockLevel, SessionId, TreeId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
+use self::keys::Keys;
 use super::{WireEngine, connect};
 use crate::dial::{DialRefused, ShareDial, Stream};
 use crate::error::ShareError;
@@ -59,6 +62,17 @@ pub(super) struct Script {
     pub(super) user: &'static str,
     /// What the server says about the session.
     pub(super) session: SessionFlags,
+    /// The signing algorithm it picks on 3.1.1, when it names one.
+    pub(super) signing: Option<u16>,
+    /// The cipher it picks on 3.1.1. Any at all means that a 3.0 one encrypts.
+    pub(super) cipher: Option<u16>,
+}
+
+impl Script {
+    /// Whether the session has a key.
+    fn is_keyed(&self) -> bool {
+        self.user != "Guest" && !self.user.is_empty()
+    }
 }
 
 impl Default for Script {
@@ -71,13 +85,15 @@ impl Default for Script {
             // server's side.
             user: "Guest",
             session: SessionFlags(SessionFlags::IS_GUEST),
+            signing: None,
+            cipher: None,
         }
     }
 }
 
 pub(super) enum Asked {
     Negotiate,
-    SessionSetup,
+    SessionSetup(SessionSetupRequest),
     TreeConnect,
     Create(CreateRequest),
     Close(FileId),
@@ -100,6 +116,7 @@ pub(super) struct Server {
     grant: u16,
     /// The rest of a message that held several requests.
     waiting: VecDeque<(Header, Vec<u8>)>,
+    keys: Keys,
 }
 
 /// A share open on a scripted server, with every request so far answered.
@@ -115,11 +132,33 @@ pub(super) fn connecting(
     options: ConnectOptions,
 ) -> (impl Future<Output = Result<WireEngine, ShareError>>, Server) {
     let (near, server) = dialled(script.grant);
-    let connecting = async move {
-        let credentials = Credentials::new(script.user, "", "");
-        connect(&near, &target(), &credentials, options).await
-    };
-    (connecting, server)
+    (connecting_over(near, script, options), server)
+}
+
+/// The same, for a client that may dial twice. The servers are in the order
+/// they are dialled in.
+pub(super) fn connecting_twice(
+    script: Script,
+    options: ConnectOptions,
+) -> (
+    impl Future<Output = Result<WireEngine, ShareError>>,
+    [Server; 2],
+) {
+    let (Near(first), server) = dialled(script.grant);
+    let (Near(second), again) = dialled(script.grant);
+    let mut streams = first.into_inner().unwrap();
+    streams.append(&mut second.into_inner().unwrap());
+    let near = Near(Mutex::new(streams));
+    (connecting_over(near, script, options), [server, again])
+}
+
+async fn connecting_over(
+    near: Near,
+    script: Script,
+    options: ConnectOptions,
+) -> Result<WireEngine, ShareError> {
+    let credentials = Credentials::new(script.user, "", "");
+    connect(&near, &target(), &credentials, options).await
 }
 
 /// Both ends of a connection on which nothing is said yet.
@@ -129,8 +168,9 @@ pub(super) fn dialled(grant: u16) -> (Near, Server) {
         stream: far,
         grant,
         waiting: VecDeque::new(),
+        keys: Keys::default(),
     };
-    (Near(Mutex::new(Some(near))), server)
+    (Near(Mutex::new(VecDeque::from([near]))), server)
 }
 
 pub(super) fn target() -> ShareTarget {
@@ -141,14 +181,14 @@ pub(super) fn target() -> ShareTarget {
     }
 }
 
-/// Hands out the client's end of the connection, once.
-pub(super) struct Near(Mutex<Option<DuplexStream>>);
+/// Hands out the client's end of each connection, once.
+pub(super) struct Near(Mutex<VecDeque<DuplexStream>>);
 
 #[async_trait]
 impl ShareDial for Near {
     async fn dial(&self, _target: &ShareTarget) -> Result<Box<dyn Stream>, DialRefused> {
-        let stream = self.0.lock().unwrap().take();
-        Ok(Box::new(stream.expect("one dial")))
+        let stream = self.0.lock().unwrap().pop_front();
+        Ok(Box::new(stream.expect("no more dials than connections")))
     }
 }
 
@@ -169,6 +209,40 @@ impl Pack for Echoed {
 impl Server {
     /// Expects a client's first request, and agrees on this dialect.
     pub(super) async fn greeted(&mut self, dialect: Dialect) {
+        let script = Script {
+            dialect,
+            ..Script::default()
+        };
+        self.greeted_as(script).await;
+    }
+
+    /// The same, and picks the algorithms the script says.
+    pub(super) async fn greeted_as(&mut self, script: Script) {
+        let Script {
+            dialect,
+            signing,
+            cipher,
+            ..
+        } = script;
+        let mut capabilities = Capabilities::LARGE_MTU;
+        let mut negotiate_contexts = Vec::new();
+        if dialect == Dialect::Smb3_1_1 {
+            if signing.is_some() || cipher.is_some() {
+                negotiate_contexts.push(NegotiateContext::PreauthIntegrity {
+                    hash_algorithms: vec![HASH_ALGORITHM_SHA512],
+                    salt: vec![1; 32],
+                });
+            }
+            negotiate_contexts.extend(cipher.map(|cipher| NegotiateContext::Encryption {
+                ciphers: vec![cipher],
+            }));
+            negotiate_contexts.extend(signing.map(|algorithm| NegotiateContext::Signing {
+                algorithms: vec![algorithm],
+            }));
+        } else if cipher.is_some() {
+            capabilities |= Capabilities::ENCRYPTION;
+        }
+        self.keys.agree(dialect, signing, cipher);
         let hello = self.next().await;
         assert!(matches!(hello.asked, Asked::Negotiate));
         self.answer(
@@ -182,14 +256,14 @@ impl Server {
                     data3: 3,
                     data4: [4; 8],
                 },
-                capabilities: Capabilities::new(Capabilities::LARGE_MTU),
+                capabilities: Capabilities::new(capabilities),
                 max_transact_size: 1024 * 1024,
                 max_read_size: MAX_TRANSFER,
                 max_write_size: MAX_TRANSFER,
                 system_time: 0,
                 server_start_time: 0,
                 security_buffer: Vec::new(),
-                negotiate_contexts: Vec::new(),
+                negotiate_contexts,
             },
         )
         .await;
@@ -200,18 +274,34 @@ impl Server {
         self.waiting.is_empty() && self.stream.read_u8().await.is_err()
     }
 
+    pub(super) async fn hang_up(&mut self) {
+        self.stream.shutdown().await.expect("hang up");
+    }
+
     /// The credits each answer grants from now on.
     pub(super) fn set_grant(&mut self, grant: u16) {
         self.grant = grant;
     }
 
-    async fn open_share(&mut self, script: Script) {
-        self.greeted(script.dialect).await;
-        self.signed_in(script.session).await;
+    pub(super) async fn open_share(&mut self, script: Script) {
+        let tree = self.asked_for_the_share(script).await;
+        self.gives_the_share(&tree).await;
+        self.told_of_the_file_system(script.file_system).await;
+    }
+
+    /// Up to the request for the share, which is left unanswered.
+    pub(super) async fn asked_for_the_share(&mut self, script: Script) -> Request {
+        self.greeted_as(script).await;
+        self.accept(script.session, script.is_keyed().then_some(script.user))
+            .await;
         let tree = self.next().await;
         assert!(matches!(tree.asked, Asked::TreeConnect));
+        tree
+    }
+
+    pub(super) async fn gives_the_share(&mut self, to: &Request) {
         self.answer(
-            &tree,
+            to,
             &TreeConnectResponse {
                 share_type: ShareType::Disk,
                 share_flags: ShareFlags::default(),
@@ -220,14 +310,21 @@ impl Server {
             },
         )
         .await;
+        if self.keys.proves_the_dialect() {
+            let request = self.next().await;
+            assert!(matches!(request.asked, Asked::Ioctl(_)));
+            self.refuse(&request, NtStatus::NOT_SUPPORTED).await;
+        }
+    }
 
+    async fn told_of_the_file_system(&mut self, file_system: Result<u32, NtStatus>) {
         self.opened(FILE).await;
         let query = self.next().await;
         let Asked::QueryInfo(asked) = &query.asked else {
             panic!("not a question about the file system");
         };
         assert_eq!(asked.info_type, InfoType::Filesystem);
-        match script.file_system {
+        match file_system {
             Ok(flags) => {
                 let mut output_buffer = flags.to_le_bytes().to_vec();
                 output_buffer.extend_from_slice(&255u32.to_le_bytes());
@@ -242,6 +339,11 @@ impl Server {
 
     /// Expects a sign-in, and accepts it with these flags.
     pub(super) async fn signed_in(&mut self, flags: SessionFlags) {
+        self.accept(flags, None).await;
+    }
+
+    /// The same. With a user, whose password is empty, the session has a key.
+    async fn accept(&mut self, flags: SessionFlags, user: Option<&str>) {
         let mut challenge = b"NTLMSSP\0".to_vec();
         challenge.extend_from_slice(&2u32.to_le_bytes());
         challenge.extend_from_slice(&[0; 20]);
@@ -254,7 +356,14 @@ impl Server {
             (NtStatus::SUCCESS, flags, Vec::new()),
         ] {
             let request = self.next().await;
-            assert!(matches!(request.asked, Asked::SessionSetup));
+            let Asked::SessionSetup(asked) = &request.asked else {
+                panic!("not a sign-in");
+            };
+            if status == NtStatus::SUCCESS
+                && let Some(user) = user
+            {
+                self.keys.derive(user, &asked.security_buffer);
+            }
             let body = SessionSetupResponse {
                 session_flags,
                 security_buffer,
@@ -273,6 +382,7 @@ impl Server {
             .read_exact(&mut message)
             .await
             .expect("the whole message");
+        let message = self.keys.open(message);
         let mut at = 0;
         loop {
             let header: Header = parse(&message[at..]);
@@ -299,7 +409,7 @@ impl Server {
                     continue;
                 }
                 Command::Negotiate => Asked::Negotiate,
-                Command::SessionSetup => Asked::SessionSetup,
+                Command::SessionSetup => Asked::SessionSetup(parse(&body)),
                 Command::TreeConnect => Asked::TreeConnect,
                 Command::Create => Asked::Create(parse(&body)),
                 Command::Close => Asked::Close(parse::<CloseRequest>(&body).file_id),
@@ -327,10 +437,20 @@ impl Server {
         let mut message = WriteCursor::new();
         header.pack(&mut message);
         body.pack(&mut message);
-        let message = message.into_inner();
+        let message = self.keys.seal(message.into_inner(), to.message_id);
         let len = u32::try_from(message.len()).expect("a short message");
         self.stream.write_u32(len).await.expect("send");
         self.stream.write_all(&message).await.expect("send");
+    }
+
+    /// Whether the last request came encrypted.
+    pub(super) fn heard_encrypted(&self) -> bool {
+        self.keys.heard_encrypted()
+    }
+
+    /// Answers in the clear from here on, signed.
+    pub(super) fn stops_encrypting(&mut self) {
+        self.keys.stop_encrypting();
     }
 
     /// Sends a message encrypted with a key the client does not have.

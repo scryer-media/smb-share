@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use super::ahead::{Ranges, ReadAhead, Window};
 use super::{
     Capabilities, Dialect, Engine, EngineCopy, EngineRead, EngineWork, EngineWrite, Entry,
-    EntryKind, FileFacts, FileIdentity, ListCursor, ListSource, Protection, SignIn, Space,
-    SparseFiles,
+    EntryKind, FileFacts, FileIdentity, ListCursor, ListSource, Protection, ProtectionCause,
+    SignIn, Space, SparseFiles,
 };
 use crate::copy::{CopyAbort, ServerCopy};
 use crate::error::{ResumeRefusal, ShareError, VerifyFailure};
@@ -1025,6 +1025,7 @@ impl Engine for MemoryEngine {
             dialect: Dialect::Smb3_1_1,
             encrypted: false,
             protection: Protection::Signed,
+            protection_cause: ProtectionCause::NothingMoreAsked,
             sign_in: SignIn::Named,
             max_write: MAX_TRANSFER,
             max_read: MAX_TRANSFER,

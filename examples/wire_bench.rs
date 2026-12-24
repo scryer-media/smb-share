@@ -1,6 +1,6 @@
 //! Measures one thing against a real server and prints it as one line of JSON.
 //!
-//! `wire_bench <address:port> <password file> <signed|encrypted> <case> [arguments]`
+//! `wire_bench <address:port> <password file> <default|signed|encrypted> <case> [arguments]`
 //!
 //! | case | arguments |
 //! | --- | --- |
@@ -23,7 +23,7 @@
 //! encryption, `turns` is too high when requests overlap: an answer that only
 //! says to wait cannot be told from a real one. `cpu_ms` is of
 //! this process as `ps` has it, to 10 ms. `BENCH_WORKERS` sets the runtime's
-//! threads.
+//! threads. `default` leaves it to the crate how the connection is protected.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -40,10 +40,19 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use smb_share::{
     ConnectOptions, Credentials, DialRefused, NamePolicy, ReadAhead, ReadHandle, Share, ShareDial,
-    SharePath, ShareTarget, Stream, UploadOptions, Verify, WorkOpen,
+    SharePath, ShareTarget, SlowSigning, Stream, UploadOptions, Verify, WorkOpen,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+
+/// What is asked of the connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protect {
+    /// Whatever the crate makes of the server.
+    Default,
+    Signed,
+    Encrypted,
+}
 
 /// What went over every connection.
 #[derive(Default)]
@@ -272,7 +281,7 @@ impl ShareDial for Dialer {
 struct Rig {
     to: SocketAddr,
     password: String,
-    encrypted: bool,
+    protection: Protect,
     counts: Arc<Counts>,
 }
 
@@ -288,7 +297,11 @@ impl Rig {
             share: "media".to_owned(),
         };
         let options = ConnectOptions {
-            require_encryption: self.encrypted,
+            require_encryption: self.protection == Protect::Encrypted,
+            slow_signing: match self.protection {
+                Protect::Default => SlowSigning::EncryptInstead,
+                Protect::Signed | Protect::Encrypted => SlowSigning::Sign,
+            },
             max_frame_bytes: 16 * 1024 * 1024,
         };
         let user = Credentials::new("rig", self.password.clone(), "");
@@ -699,12 +712,19 @@ async fn run(case: &str, rig: &Rig, arguments: &[String]) {
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let [to, password, protection, case, rest @ ..] = arguments.as_slice() else {
-        panic!("wire_bench <address:port> <password file> <signed|encrypted> <case> [arguments]");
+        panic!(
+            "wire_bench <address:port> <password file> <default|signed|encrypted> <case> [arguments]"
+        );
     };
     let rig = Rig {
         to: to.parse().unwrap(),
         password: std::fs::read_to_string(password).unwrap().trim().to_owned(),
-        encrypted: protection == "encrypted",
+        protection: match protection.as_str() {
+            "default" => Protect::Default,
+            "signed" => Protect::Signed,
+            "encrypted" => Protect::Encrypted,
+            other => panic!("no such protection: {other}"),
+        },
         counts: Arc::default(),
     };
     let workers = std::env::var("BENCH_WORKERS").map_or(2, |count| count.parse().unwrap());

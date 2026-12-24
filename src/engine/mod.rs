@@ -21,6 +21,7 @@ pub struct Capabilities {
     pub dialect: Dialect,
     pub encrypted: bool,
     pub protection: Protection,
+    pub protection_cause: ProtectionCause,
     pub sign_in: SignIn,
     /// The most bytes one write request carries.
     pub max_write: u32,
@@ -41,6 +42,27 @@ pub enum Protection {
     /// session has no key to sign or encrypt with, whatever the server
     /// requires of others.
     Unprotected,
+}
+
+/// Why the connection has the [`Protection`] it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProtectionCause {
+    /// Encrypted, because the caller insists on it.
+    CallerRequired,
+    /// Encrypted, because the server asks for it, for the session or for the
+    /// share.
+    ServerRequired,
+    /// Encrypted, because the server has no fast signing and
+    /// [`SlowSigning::EncryptInstead`](crate::SlowSigning::EncryptInstead)
+    /// was set.
+    SlowSigning,
+    /// Signed. The server offered encryption, which was asked for in place of
+    /// slow signing, and then answered no encrypted request.
+    EncryptionRefused,
+    /// Signed, with nothing that asked for more.
+    NothingMoreAsked,
+    /// Unprotected, because the session has no key.
+    NoKey,
 }
 
 /// Who the server took the user for.
