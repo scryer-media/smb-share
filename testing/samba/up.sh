@@ -12,7 +12,7 @@ set -eu
 
 start() {
   variant "$1"
-  if "$engine" container exists "$container"; then
+  if container_exists; then
     echo "$container is there already: down.sh $name removes it" >&2
     exit 1
   fi

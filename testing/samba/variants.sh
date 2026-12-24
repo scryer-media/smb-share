@@ -45,6 +45,14 @@ variant() {
   pass_file=$pass_dir/$1.pass
 }
 
+# Docker has no `exists`, so both engines are asked in a way that they share. An engine that does
+# not answer ends the script: it says nothing about the container.
+container_exists() {
+  found=$("$engine" ps -a -q --filter "name=^$container\$") || exit 1
+  [ -n "$found" ]
+}
+image_exists() { "$engine" image inspect "$image" > /dev/null 2>&1; }
+
 in_container() { "$engine" exec -i "$container" "$@"; }
 
 # A test clears the attribute and removes the file, so each run needs it put back.
@@ -59,7 +67,12 @@ put_read_only_file() {
   fi
 }
 
-engine=${CONTAINER_ENGINE:-podman}
+# CONTAINER_ENGINE names the engine: podman, or docker. Unset, it is Podman where that is installed.
+engine=${CONTAINER_ENGINE:-}
+if [ -z "$engine" ]; then
+  engine=podman
+  command -v podman > /dev/null || ! command -v docker > /dev/null || engine=docker
+fi
 here=$(cd "$(dirname "$0")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
 mkdir -p "${SMB_SHARE_PASS_DIR:?set it to a folder outside the repository, for the password files}"
