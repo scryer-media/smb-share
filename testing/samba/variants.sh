@@ -1,0 +1,51 @@
+# Sourced by the other scripts: what each variant is, and what a client finds there.
+#
+#   alpine      the Alpine release, which decides the Samba version
+#   port        the port on 127.0.0.1
+#   dialect     what is negotiated: 2.1, 3.0, 3.0.2 or 3.1.1
+#   encryption  off, offered (when the client asks) or always (whether it asks or not)
+#   guests      yes when there is a share for guests
+#   file_ids    inode, or own when the server makes up a file's id from the time it was made
+#
+# Nobody can open a share on smb21-encrypted: SMB 2.1 has no encryption.
+variants='default-423 default-418 default-412 smb21 smb21-encrypted smb30 smb302
+  smb311-signed smb311-encrypted smb311-desired guest guest-signed'
+
+variant() {
+  guests=no
+  case "$1" in
+    default-423)      alpine=3.24 port=14460 dialect=3.1.1 encryption=offered ;;
+    default-418)      alpine=3.19 port=14461 dialect=3.1.1 encryption=offered ;;
+    default-412)      alpine=3.12 port=14462 dialect=3.1.1 encryption=offered ;;
+    smb21)            alpine=3.12 port=14463 dialect=2.1   encryption=off ;;
+    smb21-encrypted)  alpine=3.24 port=14464 dialect=2.1   encryption=always ;;
+    smb30)            alpine=3.19 port=14465 dialect=3.0   encryption=always ;;
+    smb302)           alpine=3.12 port=14466 dialect=3.0.2 encryption=always ;;
+    smb311-signed)    alpine=3.24 port=14467 dialect=3.1.1 encryption=off ;;
+    smb311-encrypted) alpine=3.24 port=14468 dialect=3.1.1 encryption=always ;;
+    smb311-desired)   alpine=3.19 port=14469 dialect=3.1.1 encryption=always ;;
+    guest)            alpine=3.24 port=14470 dialect=3.1.1 encryption=offered guests=yes ;;
+    guest-signed)     alpine=3.19 port=14471 dialect=3.1.1 encryption=off guests=yes ;;
+    *) echo "unknown variant: $1; there are: all" $variants >&2; exit 2 ;;
+  esac
+  case "$alpine" in
+    3.12) file_ids=own ;;
+    *) file_ids=inode ;;
+  esac
+  name=$1
+  container=weaver-smb-$1
+  image=weaver-smb-samba:alpine-$alpine
+  pass_file=$pass_dir/$1.pass
+}
+
+engine=${CONTAINER_ENGINE:-podman}
+here=$(cd "$(dirname "$0")" && pwd -P)
+repo=$(cd "$here/../.." && pwd -P)
+mkdir -p "${SMB_SHARE_PASS_DIR:?set it to a folder outside the repository, for the password files}"
+pass_dir=$(cd "$SMB_SHARE_PASS_DIR" && pwd -P)
+case "$pass_dir/" in
+  "$repo"/*) echo "the password files must be outside the repository" >&2; exit 2 ;;
+esac
+
+wanted=${1:?name a variant, or all}
+[ "$wanted" != all ] || wanted=$variants
