@@ -328,6 +328,15 @@ impl Server {
         self.stream.write_all(&message).await.expect("send");
     }
 
+    /// Sends a message encrypted with a key the client does not have.
+    pub(super) async fn encrypted(&mut self) {
+        let mut message = b"\xFDSMB".to_vec();
+        message.extend_from_slice(&[7; 96]);
+        let len = u32::try_from(message.len()).expect("a short message");
+        self.stream.write_u32(len).await.expect("send");
+        self.stream.write_all(&message).await.expect("send");
+    }
+
     pub(super) async fn answer(&mut self, to: &Request, body: &dyn Pack) {
         self.reply(&to.header, NtStatus::SUCCESS, body).await;
     }

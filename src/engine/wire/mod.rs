@@ -138,12 +138,10 @@ async fn sparse_files(
         Ok(_) => return Ok(SparseFiles::Unsupported),
         Err(error) => cause(conn, fault, error),
     };
-    match error {
-        ShareError::ConnectionLost | ShareError::ServerUnresponsive | ShareError::Tampered => {
-            Err(error)
-        }
-        error if conn.is_disconnected() => Err(error),
-        _ => Ok(SparseFiles::Unknown),
+    if error.ends_the_connection() || conn.is_disconnected() {
+        Err(error)
+    } else {
+        Ok(SparseFiles::Unknown)
     }
 }
 
@@ -179,7 +177,12 @@ fn cause(conn: &Connection, fault: &FrameFault, error: smb2::Error) -> ShareErro
     }
     let seen = conn.diagnostics().metrics;
     if seen.decrypt_failures > 0 {
-        ShareError::Tampered
+        match conn.current_session() {
+            // Without a key nothing could have been decrypted. The server
+            // encrypts anyway, whoever is signed in.
+            Some(session) if !session.should_sign => ShareError::EncryptionRequired,
+            Some(_) | None => ShareError::Tampered,
+        }
     } else if fault.is_set() || seen.malformed_frames > 0 || seen.decompress_failures > 0 {
         ShareError::Malformed
     } else {
@@ -202,6 +205,7 @@ fn dialect(dialect: smb2::types::Dialect) -> Dialect {
 
 #[cfg(test)]
 mod tests {
+    use smb2::msg::session_setup::SessionFlags;
     use smb2::types::Dialect as WireDialect;
 
     use super::scripted::{Script, connecting};
@@ -224,6 +228,49 @@ mod tests {
             let (refused, ()) = tokio::join!(connecting, server.greeted(dialect));
             assert_eq!(refused.err(), Some(ShareError::EncryptionUnavailable));
             assert!(server.hears_no_more().await, "{dialect:?}");
+        }
+    }
+
+    /// The named one is on a version that does not sign its sign-in, so the
+    /// scripted server needs no key.
+    #[tokio::test]
+    async fn an_encrypted_reply_is_tampering_only_where_there_is_a_key() {
+        let encrypting = SessionFlags(SessionFlags::ENCRYPT_DATA);
+        let guest = SessionFlags(SessionFlags::IS_GUEST);
+        for (dialect, user, session, meaning) in [
+            (
+                WireDialect::Smb3_0_2,
+                "",
+                encrypting,
+                ShareError::EncryptionRequired,
+            ),
+            (
+                WireDialect::Smb3_1_1,
+                "Guest",
+                guest,
+                ShareError::EncryptionRequired,
+            ),
+            (
+                WireDialect::Smb2_1,
+                "user",
+                SessionFlags(0),
+                ShareError::Tampered,
+            ),
+        ] {
+            let script = Script {
+                dialect,
+                user,
+                session,
+                ..Script::default()
+            };
+            let (connecting, mut server) = connecting(script, ConnectOptions::default());
+            let (refused, ()) = tokio::join!(connecting, async {
+                server.greeted(dialect).await;
+                server.signed_in(session).await;
+                server.next().await;
+                server.encrypted().await;
+            });
+            assert_eq!(refused.err(), Some(meaning), "{user:?}");
         }
     }
 }

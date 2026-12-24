@@ -25,6 +25,10 @@ pub enum ShareError {
     /// Encryption is required and this connection cannot have it.
     #[error("encryption is required but the server does not offer it")]
     EncryptionUnavailable,
+    /// The server encrypts, and a guest or anonymous session has no key to
+    /// read it with. Signing in with an account gives it one.
+    #[error("the server requires encryption, which a session without an account cannot have")]
+    EncryptionRequired,
     /// A reply failed its signature or could not be decrypted.
     #[error("a reply from the server failed its integrity check")]
     Tampered,
@@ -114,6 +118,7 @@ impl ShareError {
             | Self::GuestRefused
             | Self::SessionRefused
             | Self::EncryptionUnavailable
+            | Self::EncryptionRequired
             | Self::Tampered
             | Self::AccessDenied
             | Self::NotFound
@@ -139,6 +144,47 @@ impl ShareError {
             | Self::ResumeRefused(_)
             | Self::CheckpointUnreadable
             | Self::ShareNotFound
+            | Self::Malformed => false,
+        }
+    }
+
+    /// Whether a connection that answered this has nothing more to give.
+    pub(crate) fn ends_the_connection(&self) -> bool {
+        match self {
+            Self::ConnectionLost
+            | Self::ServerUnresponsive
+            | Self::Tampered
+            | Self::EncryptionRequired => true,
+            Self::Dial(_)
+            | Self::SignInRefused
+            | Self::GuestRefused
+            | Self::SessionRefused
+            | Self::EncryptionUnavailable
+            | Self::AccessDenied
+            | Self::NotFound
+            | Self::AlreadyExists
+            | Self::NotADirectory
+            | Self::IsADirectory
+            | Self::IsALink
+            | Self::DirectoryNotEmpty
+            | Self::InUse
+            | Self::ReadOnly
+            | Self::NoRoom
+            | Self::QuotaExceeded
+            | Self::NameInvalid(_)
+            | Self::LinksUnsupported
+            | Self::CopyUnsupported
+            | Self::DifferentShare
+            | Self::TooLarge { .. }
+            | Self::ShortWrite { .. }
+            | Self::FlushUnsupported
+            | Self::SparseUnsupported
+            | Self::ReserveUnsupported
+            | Self::VerifyFailed(_)
+            | Self::ResumeRefused(_)
+            | Self::CheckpointUnreadable
+            | Self::ShareNotFound
+            | Self::Protocol { .. }
             | Self::Malformed => false,
         }
     }
@@ -216,6 +262,7 @@ mod tests {
             ShareError::GuestRefused,
             ShareError::SessionRefused,
             ShareError::EncryptionUnavailable,
+            ShareError::EncryptionRequired,
             ShareError::Tampered,
             ShareError::AccessDenied,
             ShareError::NotFound,
