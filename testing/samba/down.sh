@@ -1,12 +1,17 @@
 #!/bin/sh
-# Removes the container, its image and the password file that up.sh made.
+# Removes the containers and password files that up.sh made, and each image nothing uses any more.
+#
+#   SMB_SHARE_PASS_DIR=<folder given to up.sh> down.sh <variant>|all
 set -eu
 
-engine=${CONTAINER_ENGINE:-podman}
-pass_file=${SMB_SHARE_PASS_FILE:?set it to the file given to up.sh}
+. "$(dirname "$0")/variants.sh"
 
-"$engine" rm -f --ignore smb-share-rig > /dev/null
-if "$engine" image exists smb-share-rig; then
-  "$engine" rmi smb-share-rig > /dev/null
-fi
-rm -f "$pass_file"
+for each in $wanted; do
+  variant "$each"
+  "$engine" rm -f --ignore "$container" > /dev/null
+  if "$engine" image exists "$image" &&
+    [ -z "$("$engine" ps -a -q --filter "ancestor=$image")" ]; then
+    "$engine" rmi "$image" > /dev/null
+  fi
+  rm -f "$pass_file"
+done

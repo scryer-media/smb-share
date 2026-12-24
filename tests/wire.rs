@@ -1,9 +1,12 @@
-//! The behaviour of a share, against the Samba server in `testing/samba`.
+//! The behaviour of a share, against the Samba servers in `testing/samba`.
 //!
-//! Every test is ignored unless asked for, and needs the server that `up.sh` starts:
+//! Every test is ignored unless asked for, and needs a server that `up.sh` starts. `test.sh` runs
+//! them against one, as this does:
 //!
 //! ```text
-//! SMB_SHARE_ADDR=127.0.0.1:14452 SMB_SHARE_PASS_FILE=<file> SMB_SHARE_MODE=signed \
+//! SMB_SHARE_ADDR=127.0.0.1:14460 SMB_SHARE_PASS_FILE=<file> \
+//! SMB_SHARE_DIALECT=3.1.1 SMB_SHARE_ENCRYPTION=offered SMB_SHARE_GUESTS=no \
+//! SMB_SHARE_ANONYMOUS=no-share \
 //!   cargo test --locked --test wire -- --ignored --nocapture
 //! ```
 //!
@@ -27,8 +30,8 @@ use scenarios::{
     read_all, released, resume_and_finish, upload_to_checkpoint,
 };
 use smb_share::{
-    ConnectOptions, Credentials, DialRefused, Dialect, EntryKind, Share, ShareDial, ShareError,
-    SharePath, ShareTarget, Stream, WorkOpen,
+    ConnectOptions, Credentials, DialRefused, Dialect, EntryKind, Protection, Share, ShareDial,
+    ShareError, SharePath, ShareTarget, SignIn, Stream, WorkOpen,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -55,12 +58,73 @@ fn password() -> String {
         .to_owned()
 }
 
-/// Whether the server was started to require encryption, or to offer none.
+/// What the server does about encryption.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Encryption {
+    Off,
+    /// Only when the client asks.
+    Offered,
+    /// Whether the client asks or not.
+    Always,
+}
+
+fn encryption() -> Encryption {
+    match setting("SMB_SHARE_ENCRYPTION").as_str() {
+        "off" => Encryption::Off,
+        "offered" => Encryption::Offered,
+        "always" => Encryption::Always,
+        other => panic!("SMB_SHARE_ENCRYPTION is {other}, not off, offered or always"),
+    }
+}
+
+/// The one dialect the server and the crate should agree on.
+fn dialect() -> Dialect {
+    match setting("SMB_SHARE_DIALECT").as_str() {
+        "2.1" => Dialect::Smb2_1,
+        "3.0" => Dialect::Smb3_0,
+        "3.0.2" => Dialect::Smb3_0_2,
+        "3.1.1" => Dialect::Smb3_1_1,
+        other => panic!("SMB_SHARE_DIALECT is {other}, not 2.1, 3.0, 3.0.2 or 3.1.1"),
+    }
+}
+
+/// Whether the server lets guests in, and has the share `public` for them.
+fn guests() -> bool {
+    match setting("SMB_SHARE_GUESTS").as_str() {
+        "yes" => true,
+        "no" => false,
+        other => panic!("SMB_SHARE_GUESTS is {other}, not yes or no"),
+    }
+}
+
+/// What a client gets that signs in as nobody and asks for the share `public`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Anonymous {
+    LetIn,
+    /// A session, and no such share.
+    NoShare,
+    NoSession,
+    /// A session, and answers it has no key to read.
+    Encrypted,
+}
+
+fn anonymous() -> Anonymous {
+    match setting("SMB_SHARE_ANONYMOUS").as_str() {
+        "let-in" => Anonymous::LetIn,
+        "no-share" => Anonymous::NoShare,
+        "no-session" => Anonymous::NoSession,
+        "encrypted" => Anonymous::Encrypted,
+        other => {
+            panic!("SMB_SHARE_ANONYMOUS is {other}, not let-in, no-share, no-session or encrypted")
+        }
+    }
+}
+
+/// Whether a connection is encrypted when the crate does not insist on it.
 fn encrypted() -> bool {
-    match setting("SMB_SHARE_MODE").as_str() {
-        "signed" => false,
-        "encrypted" => true,
-        other => panic!("SMB_SHARE_MODE is {other}, not signed or encrypted"),
+    match encryption() {
+        Encryption::Off | Encryption::Offered => false,
+        Encryption::Always => true,
     }
 }
 
@@ -107,6 +171,41 @@ impl Switch {
 struct Wire {
     tcp: TcpStream,
     switch: Arc<Switch>,
+    sent: Option<Sent>,
+}
+
+/// Everything a connection sent.
+type Sent = Arc<Mutex<Vec<u8>>>;
+
+/// What every request after the sign-in has. They must all have the same.
+fn protection(sent: &Sent) -> Protection {
+    const NEGOTIATE: u16 = 0;
+    const SESSION_SETUP: u16 = 1;
+    const SIGNED: u32 = 0x0000_0008;
+
+    let sent = sent.lock().unwrap();
+    let mut rest = sent.as_slice();
+    let mut found = None;
+    while let Some((length, after)) = rest.split_first_chunk::<4>() {
+        let length = u32::from_be_bytes(*length) as usize;
+        let (frame, after) = after.split_at(length);
+        rest = after;
+        let this = match &frame[..4] {
+            b"\xFDSMB" => Protection::Encrypted,
+            b"\xFESMB" => {
+                let command = u16::from_le_bytes(frame[12..14].try_into().unwrap());
+                let flags = u32::from_le_bytes(frame[16..20].try_into().unwrap());
+                match command {
+                    NEGOTIATE | SESSION_SETUP => continue,
+                    _ if flags & SIGNED != 0 => Protection::Signed,
+                    _ => Protection::Unprotected,
+                }
+            }
+            other => panic!("a frame begins with {other:02x?}"),
+        };
+        assert_eq!(*found.get_or_insert(this), this, "requests differ");
+    }
+    found.expect("a request after the sign-in")
 }
 
 impl AsyncRead for Wire {
@@ -132,7 +231,11 @@ impl AsyncWrite for Wire {
         if self.switch.is_cut() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        Pin::new(&mut self.tcp).poll_write(cx, buf)
+        let written = std::task::ready!(Pin::new(&mut self.tcp).poll_write(cx, buf))?;
+        if let Some(sent) = &self.sent {
+            sent.lock().unwrap().extend_from_slice(&buf[..written]);
+        }
+        Poll::Ready(Ok(written))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -148,6 +251,7 @@ impl AsyncWrite for Wire {
 #[derive(Default)]
 struct Dial {
     switch: Arc<Switch>,
+    sent: Option<Sent>,
 }
 
 #[async_trait]
@@ -164,6 +268,7 @@ impl ShareDial for Dial {
         Ok(Box::new(Wire {
             tcp,
             switch: Arc::clone(&self.switch),
+            sent: self.sent.clone(),
         }))
     }
 }
@@ -188,6 +293,7 @@ async fn connect_with_switch() -> (Share, Arc<Switch>) {
     let share = Share::connect(
         Arc::new(Dial {
             switch: Arc::clone(&switch),
+            sent: None,
         }),
         target(SHARE),
         credentials(),
@@ -196,6 +302,22 @@ async fn connect_with_switch() -> (Share, Arc<Switch>) {
     .await
     .expect("connect");
     (share, switch)
+}
+
+/// Connects, and keeps what is sent for `protection`.
+async fn connect_as(
+    share: &str,
+    credentials: Credentials,
+    require_encryption: bool,
+) -> Result<(Share, Sent), ShareError> {
+    let sent = Sent::default();
+    let dial = Dial {
+        switch: Arc::default(),
+        sent: Some(Arc::clone(&sent)),
+    };
+    let options = options(require_encryption);
+    let share = Share::connect(Arc::new(dial), target(share), credentials, options).await?;
+    Ok((share, sent))
 }
 
 /// A folder no other test and no earlier run has.
@@ -448,38 +570,96 @@ async fn a_dropped_call_leaves_the_share_correct_or_lost() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the Samba rig"]
 async fn the_connection_is_what_the_server_was_set_to() {
-    let share = connect().await;
+    let (share, sent) = connect_as(SHARE, credentials(), encrypted())
+        .await
+        .expect("connect");
     let capabilities = share.capabilities();
-    assert_eq!(capabilities.dialect, Dialect::Smb3_1_1);
+    let space = share.free_space().await.expect("space");
+    let protection = protection(&sent);
+    println!("CONNECTION {capabilities:?} {protection:?}");
+    assert_eq!(capabilities.dialect, dialect());
     assert_eq!(capabilities.encrypted, encrypted());
+    let expected = if encrypted() {
+        Protection::Encrypted
+    } else {
+        Protection::Signed
+    };
+    assert_eq!(protection, expected);
+    assert_eq!(capabilities.protection, expected);
+    assert_eq!(capabilities.sign_in, SignIn::Named);
     assert!(capabilities.max_write >= 65_536);
     assert!(capabilities.max_read >= 65_536);
-    let space = share.free_space().await.expect("space");
     assert!(space.free_bytes > 0 && space.free_bytes <= space.total_bytes);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the Samba rig"]
 async fn encryption_is_had_or_refused() {
-    let asked = Share::connect(
-        Arc::new(Dial::default()),
-        target(SHARE),
-        credentials(),
-        options(true),
-    )
-    .await;
-    if encrypted() {
-        assert!(asked.expect("connect").capabilities().encrypted);
-        let unasked = Share::connect(
-            Arc::new(Dial::default()),
-            target(SHARE),
-            credentials(),
-            options(false),
-        )
-        .await;
-        assert!(unasked.expect("connect").capabilities().encrypted);
-    } else {
-        assert_eq!(asked.err(), Some(ShareError::EncryptionUnavailable));
+    let connect = async |require_encryption| {
+        let (share, sent) = connect_as(SHARE, credentials(), require_encryption).await?;
+        share.free_space().await?;
+        let protection = protection(&sent);
+        assert_eq!(share.capabilities().protection, protection);
+        assert_eq!(
+            share.capabilities().encrypted,
+            protection == Protection::Encrypted
+        );
+        Ok::<_, ShareError>(protection)
+    };
+    let (asked, unasked) = (connect(true).await, connect(false).await);
+    println!("CONNECTION encryption asked for: {asked:?}, not asked for: {unasked:?}");
+    let can_encrypt = dialect() >= Dialect::Smb3_0;
+    let (expected_asked, expected_unasked) = match encryption() {
+        Encryption::Off => (
+            Err(ShareError::EncryptionUnavailable),
+            Ok(Protection::Signed),
+        ),
+        Encryption::Offered => (Ok(Protection::Encrypted), Ok(Protection::Signed)),
+        Encryption::Always if can_encrypt => (Ok(Protection::Encrypted), Ok(Protection::Encrypted)),
+        Encryption::Always => (
+            Err(ShareError::EncryptionUnavailable),
+            Err(ShareError::SessionRefused),
+        ),
+    };
+    assert_eq!(asked, expected_asked);
+    assert_eq!(unasked, expected_unasked);
+}
+
+/// A guest has no key to sign or encrypt with, so nothing a guest sends is protected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn guests_are_let_in_or_refused() {
+    for (user, sign_in) in [("Guest", SignIn::Guest), ("", SignIn::Anonymous)] {
+        let connect =
+            async |encrypt| connect_as("public", Credentials::new(user, "", ""), encrypt).await;
+        let answer = connect(false).await;
+        if !guests() {
+            let error = answer.map(drop).expect_err("a guest was let in");
+            println!("CONNECTION guest {user:?}: {error:?}");
+            let expected = match (sign_in, anonymous()) {
+                (SignIn::Named | SignIn::Guest, _) => ShareError::SignInRefused,
+                (SignIn::Anonymous, Anonymous::NoShare) => ShareError::ShareNotFound,
+                (SignIn::Anonymous, Anonymous::NoSession) => ShareError::SessionRefused,
+                (SignIn::Anonymous, Anonymous::Encrypted) => ShareError::EncryptionRequired,
+                (SignIn::Anonymous, Anonymous::LetIn) => panic!("nobody was refused"),
+            };
+            assert_eq!(error, expected);
+            continue;
+        }
+        let (share, sent) = answer.unwrap_or_else(|error| panic!("guest {user:?}: {error:?}"));
+        let dir = own_folder(&share, "guests").await;
+        scenarios::an_upload_appears_only_when_finished(&share, &dir).await;
+        let protection = protection(&sent);
+        let capabilities = share.capabilities();
+        println!("CONNECTION guest {user:?}: {capabilities:?} {protection:?}");
+        assert_eq!(protection, Protection::Unprotected);
+        assert_eq!(capabilities.protection, Protection::Unprotected);
+        assert_eq!(capabilities.sign_in, sign_in);
+        assert!(!capabilities.encrypted);
+        assert_eq!(
+            connect(true).await.map(drop).err(),
+            Some(ShareError::EncryptionUnavailable)
+        );
     }
 }
 
@@ -504,7 +684,11 @@ async fn a_connection_that_cannot_be_made_says_why() {
         connect(SHARE, Credentials::new("nobody-here", password(), ""))
             .await
             .err(),
-        Some(ShareError::SignInRefused)
+        Some(if guests() {
+            ShareError::GuestRefused
+        } else {
+            ShareError::SignInRefused
+        })
     );
     assert_eq!(
         connect("no-such-share", credentials()).await.err(),
@@ -525,7 +709,70 @@ async fn only_visible_disk_shares_are_listed() {
     .await
     .expect("list the shares");
     shares.sort();
-    assert_eq!(shares, ["locked", "media", "small"]);
+    let mut expected = vec!["locked", "media", "names", "sensitive", "small"];
+    if guests() {
+        expected.insert(3, "public");
+    }
+    assert_eq!(shares, expected);
+}
+
+/// `up.sh` puts the files there. Their names were not sent by this crate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn names_of_any_script_and_length_are_listed_and_opened() {
+    let mut expected = [
+        "Ünïcödé – año/Été à Paris.mkv".to_owned(),
+        "映画/千と千尋の神隠し.mkv".to_owned(),
+        "Фильмы/Сталкер.mkv".to_owned(),
+        "أفلام/فيلم.mkv".to_owned(),
+        "emoji 🎬/clip 🎞.mkv".to_owned(),
+        "decomposed/e\u{301}te\u{301}.mkv".to_owned(),
+        format!("long/{}.mkv", "a".repeat(251)),
+        format!("long/{}", "映".repeat(85)),
+        format!("deep/{}file.mkv", format!("{}/", "d".repeat(50)).repeat(12)),
+    ];
+    expected.sort();
+
+    let share = connect_to("names").await;
+    let mut files = Vec::new();
+    let mut dirs = vec![path("")];
+    while let Some(dir) = dirs.pop() {
+        for (name, entry) in entries(&share, &dir).await {
+            let found = at(&dir, &name);
+            match entry.kind {
+                EntryKind::Dir => dirs.push(found),
+                EntryKind::File => {
+                    assert_eq!(read_all(&share, &found).await, b"found\n", "{found}");
+                    files.push(found.to_string());
+                }
+                other => panic!("{found} is a {other:?}"),
+            }
+        }
+    }
+    files.sort();
+    assert_eq!(files, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn a_case_sensitive_share_tells_names_apart() {
+    let share = connect_to("sensitive").await;
+    let dir = own_folder(&share, "a_case_sensitive_share").await;
+    for name in ["Name", "name"] {
+        share
+            .write_small(&at(&dir, name), name.as_bytes())
+            .await
+            .expect("write");
+    }
+    assert_eq!(names(&share, &dir).await, ["Name", "name"]);
+    assert_eq!(read_all(&share, &at(&dir, "Name")).await, b"Name");
+    assert_eq!(read_all(&share, &at(&dir, "name")).await, b"name");
+    assert_eq!(
+        share.stat(&at(&dir, "NAME")).await,
+        Err(ShareError::NotFound)
+    );
+    share.remove_file(&at(&dir, "Name")).await.expect("remove");
+    assert_eq!(names(&share, &dir).await, ["name"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

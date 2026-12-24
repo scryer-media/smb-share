@@ -17,12 +17,38 @@ pub(crate) mod wire;
 pub struct Capabilities {
     pub dialect: Dialect,
     pub encrypted: bool,
+    pub protection: Protection,
+    pub sign_in: SignIn,
     /// The most bytes one write request carries.
     pub max_write: u32,
     /// The most bytes one read request returns.
     pub max_read: u32,
     /// Asked for once, when the share is opened.
     pub sparse_files: SparseFiles,
+}
+
+/// What keeps others on the network from the requests and their answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Protection {
+    /// Nobody else can read or change them.
+    Encrypted,
+    /// Nobody else can change them.
+    Signed,
+    /// Anyone on the way can read and change them. A guest or anonymous
+    /// session has no key to sign or encrypt with, whatever the server
+    /// requires of others.
+    Unprotected,
+}
+
+/// Who the server took the user for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SignIn {
+    /// The account that was named.
+    Named,
+    /// The server's guest.
+    Guest,
+    /// Nobody.
+    Anonymous,
 }
 
 /// Whether the share's file system can leave the unwritten parts of a file
@@ -43,6 +69,16 @@ pub enum Dialect {
     Smb3_0,
     Smb3_0_2,
     Smb3_1_1,
+}
+
+impl Dialect {
+    /// Whether the version has encryption at all.
+    pub(crate) fn can_encrypt(self) -> bool {
+        match self {
+            Self::Smb2_0_2 | Self::Smb2_1 => false,
+            Self::Smb3_0 | Self::Smb3_0_2 | Self::Smb3_1_1 => true,
+        }
+    }
 }
 
 /// Room on the share, as the signed-in account sees it.

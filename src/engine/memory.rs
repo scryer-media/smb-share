@@ -9,7 +9,7 @@ use async_trait::async_trait;
 
 use super::{
     Capabilities, Dialect, Engine, EngineRead, EngineWork, EngineWrite, Entry, EntryKind,
-    FileFacts, FileIdentity, ListCursor, ListSource, Space, SparseFiles,
+    FileFacts, FileIdentity, ListCursor, ListSource, Protection, SignIn, Space, SparseFiles,
 };
 use crate::error::{ResumeRefusal, ShareError};
 use crate::path::{NameRefused, ShareName, SharePath};
@@ -819,6 +819,8 @@ impl Engine for MemoryEngine {
         Capabilities {
             dialect: Dialect::Smb3_1_1,
             encrypted: false,
+            protection: Protection::Signed,
+            sign_in: SignIn::Named,
             max_write: MAX_TRANSFER,
             max_read: MAX_TRANSFER,
             sparse_files: if lock(&self.0.state).sparse {

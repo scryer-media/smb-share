@@ -30,7 +30,8 @@ pub use dial::{DialRefused, ShareDial, Stream};
 #[cfg(feature = "test-support")]
 pub use engine::memory::MemoryShare;
 pub use engine::{
-    Capabilities, Dialect, Entry, EntryKind, FileFacts, FileIdentity, Space, SparseFiles,
+    Capabilities, Dialect, Entry, EntryKind, FileFacts, FileIdentity, Protection, SignIn, Space,
+    SparseFiles,
 };
 pub use error::{Command, ResumeRefusal, ShareError, VerifyFailure};
 pub use path::{NamePolicy, NameRefused, ShareName, SharePath};

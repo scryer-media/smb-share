@@ -89,6 +89,10 @@ pub(super) fn status(command: WireCommand, status: NtStatus) -> ShareError {
         | NtStatus::OBJECT_NAME_NOT_FOUND
         | NtStatus::OBJECT_PATH_NOT_FOUND => ShareError::NotFound,
         NtStatus::OBJECT_NAME_COLLISION => ShareError::AlreadyExists,
+        // No share is open yet for anyone to be denied.
+        NtStatus::ACCESS_DENIED if command == WireCommand::SessionSetup => {
+            ShareError::SessionRefused
+        }
         NtStatus::ACCESS_DENIED => ShareError::AccessDenied,
         NtStatus::CANNOT_DELETE => ShareError::ReadOnly,
         NtStatus::FILE_IS_A_DIRECTORY => ShareError::IsADirectory,
@@ -245,6 +249,23 @@ mod tests {
             };
             assert_eq!(error(answered), meaning, "0x{number:08X}");
         }
+    }
+
+    #[test]
+    fn access_denied_to_a_sign_in_is_about_the_session() {
+        let denied = NtStatus::ACCESS_DENIED;
+        assert_eq!(
+            status(WireCommand::SessionSetup, denied),
+            ShareError::SessionRefused
+        );
+        assert_eq!(
+            status(WireCommand::TreeConnect, denied),
+            ShareError::AccessDenied
+        );
+        assert_eq!(
+            status(WireCommand::SessionSetup, NtStatus::LOGON_FAILURE),
+            ShareError::SignInRefused
+        );
     }
 
     #[test]

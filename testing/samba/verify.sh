@@ -1,15 +1,15 @@
 #!/bin/sh
 # Checks on the server what the wire tests say it should hold.
 #
-#   cargo test --locked --test wire -- --ignored --nocapture > log
-#   verify.sh < log
+#   SMB_SHARE_PASS_DIR=<folder given to up.sh> verify.sh <variant> < log
 set -eu
 
-engine=${CONTAINER_ENGINE:-podman}
+. "$(dirname "$0")/variants.sh"
+variant "$wanted"
 checked=0
 failed=0
 
-on_server() { "$engine" exec smb-share-rig "$@" < /dev/null; }
+on_server() { "$engine" exec "$container" "$@" < /dev/null; }
 
 lines=$(mktemp)
 trap 'rm -f "$lines"' EXIT
@@ -17,6 +17,10 @@ trap 'rm -f "$lines"' EXIT
 sed -n 's/^.*\(VERIFY .*\)$/\1/p' > "$lines"
 
 while read -r _ kind expected path; do
+  if [ "$kind" = inode ] && [ "$file_ids" = own ]; then
+    echo "inode of $path is not checked: this server gives files ids of its own"
+    continue
+  fi
   case "$kind" in
     sha256) found=$(on_server sha256sum "/share/$path" | cut -d ' ' -f 1) ;;
     links) found=$(on_server stat -c %h "/share/$path") ;;
