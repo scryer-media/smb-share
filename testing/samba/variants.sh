@@ -5,27 +5,29 @@
 #   dialect     what is negotiated: 2.1, 3.0, 3.0.2 or 3.1.1
 #   encryption  off, offered (when the client asks) or always (whether it asks or not)
 #   guests      yes when there is a share for guests
+#   anonymous   what a client gets that signs in as nobody: let-in, no-share (a session, and no
+#               share for it), no-session, or encrypted (answers it has no key to read)
+#   opens       no when nobody can open a share, which is so where encryption is required and the
+#               dialect has none
 #   file_ids    inode, or own when the server makes up a file's id from the time it was made
-#
-# Nobody can open a share on smb21-encrypted: SMB 2.1 has no encryption.
 variants='default-423 default-418 default-412 smb21 smb21-encrypted smb30 smb302
   smb311-signed smb311-encrypted smb311-desired guest guest-signed'
 
 variant() {
-  guests=no
+  guests=no anonymous=no-share opens=yes
   case "$1" in
     default-423)      alpine=3.24 port=14460 dialect=3.1.1 encryption=offered ;;
     default-418)      alpine=3.19 port=14461 dialect=3.1.1 encryption=offered ;;
     default-412)      alpine=3.12 port=14462 dialect=3.1.1 encryption=offered ;;
     smb21)            alpine=3.12 port=14463 dialect=2.1   encryption=off ;;
-    smb21-encrypted)  alpine=3.24 port=14464 dialect=2.1   encryption=always ;;
-    smb30)            alpine=3.19 port=14465 dialect=3.0   encryption=always ;;
-    smb302)           alpine=3.12 port=14466 dialect=3.0.2 encryption=always ;;
+    smb21-encrypted)  alpine=3.24 port=14464 dialect=2.1   encryption=always anonymous=no-session opens=no ;;
+    smb30)            alpine=3.19 port=14465 dialect=3.0   encryption=always anonymous=no-session ;;
+    smb302)           alpine=3.12 port=14466 dialect=3.0.2 encryption=always anonymous=encrypted ;;
     smb311-signed)    alpine=3.24 port=14467 dialect=3.1.1 encryption=off ;;
-    smb311-encrypted) alpine=3.24 port=14468 dialect=3.1.1 encryption=always ;;
+    smb311-encrypted) alpine=3.24 port=14468 dialect=3.1.1 encryption=always anonymous=no-session ;;
     smb311-desired)   alpine=3.19 port=14469 dialect=3.1.1 encryption=always ;;
-    guest)            alpine=3.24 port=14470 dialect=3.1.1 encryption=offered guests=yes ;;
-    guest-signed)     alpine=3.19 port=14471 dialect=3.1.1 encryption=off guests=yes ;;
+    guest)            alpine=3.24 port=14470 dialect=3.1.1 encryption=offered guests=yes anonymous=let-in ;;
+    guest-signed)     alpine=3.19 port=14471 dialect=3.1.1 encryption=off guests=yes anonymous=let-in ;;
     *) echo "unknown variant: $1; there are: all" $variants >&2; exit 2 ;;
   esac
   case "$alpine" in

@@ -41,7 +41,7 @@ start() {
   "$engine" exec -u rig "$container" sh /etc/samba/seed.sh
   # Sets the read-only attribute as a client does, since the server keeps it in its own form.
   # Where no client can open a share, there is nobody to set it for.
-  if [ "$dialect $encryption" != "2.1 always" ]; then
+  if [ "$opens" = yes ]; then
     { echo "username = rig"; printf 'password = '; cat "$pass_file"; echo; } |
       in_container smbclient //127.0.0.1/media -A /dev/stdin -c 'setmode seed/read-only +r'
   fi

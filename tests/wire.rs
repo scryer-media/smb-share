@@ -6,6 +6,7 @@
 //! ```text
 //! SMB_SHARE_ADDR=127.0.0.1:14460 SMB_SHARE_PASS_FILE=<file> \
 //! SMB_SHARE_DIALECT=3.1.1 SMB_SHARE_ENCRYPTION=offered SMB_SHARE_GUESTS=no \
+//! SMB_SHARE_ANONYMOUS=no-share \
 //!   cargo test --locked --test wire -- --ignored --nocapture
 //! ```
 //!
@@ -29,8 +30,8 @@ use scenarios::{
     read_all, released, resume_and_finish, upload_to_checkpoint,
 };
 use smb_share::{
-    ConnectOptions, Credentials, DialRefused, Dialect, EntryKind, Share, ShareDial, ShareError,
-    SharePath, ShareTarget, Stream, WorkOpen,
+    ConnectOptions, Credentials, DialRefused, Dialect, EntryKind, Protection, Share, ShareDial,
+    ShareError, SharePath, ShareTarget, SignIn, Stream, WorkOpen,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -96,6 +97,29 @@ fn guests() -> bool {
     }
 }
 
+/// What a client gets that signs in as nobody and asks for the share `public`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Anonymous {
+    LetIn,
+    /// A session, and no such share.
+    NoShare,
+    NoSession,
+    /// A session, and answers it has no key to read.
+    Encrypted,
+}
+
+fn anonymous() -> Anonymous {
+    match setting("SMB_SHARE_ANONYMOUS").as_str() {
+        "let-in" => Anonymous::LetIn,
+        "no-share" => Anonymous::NoShare,
+        "no-session" => Anonymous::NoSession,
+        "encrypted" => Anonymous::Encrypted,
+        other => {
+            panic!("SMB_SHARE_ANONYMOUS is {other}, not let-in, no-share, no-session or encrypted")
+        }
+    }
+}
+
 /// Whether a connection is encrypted when the crate does not insist on it.
 fn encrypted() -> bool {
     match encryption() {
@@ -153,14 +177,6 @@ struct Wire {
 /// Everything a connection sent.
 type Sent = Arc<Mutex<Vec<u8>>>;
 
-/// How the requests of a session are protected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Protection {
-    Encrypted,
-    Signed,
-    Bare,
-}
-
 /// What every request after the sign-in has. They must all have the same.
 fn protection(sent: &Sent) -> Protection {
     const NEGOTIATE: u16 = 0;
@@ -182,7 +198,7 @@ fn protection(sent: &Sent) -> Protection {
                 match command {
                     NEGOTIATE | SESSION_SETUP => continue,
                     _ if flags & SIGNED != 0 => Protection::Signed,
-                    _ => Protection::Bare,
+                    _ => Protection::Unprotected,
                 }
             }
             other => panic!("a frame begins with {other:02x?}"),
@@ -569,6 +585,8 @@ async fn the_connection_is_what_the_server_was_set_to() {
         Protection::Signed
     };
     assert_eq!(protection, expected);
+    assert_eq!(capabilities.protection, expected);
+    assert_eq!(capabilities.sign_in, SignIn::Named);
     assert!(capabilities.max_write >= 65_536);
     assert!(capabilities.max_read >= 65_536);
     assert!(space.free_bytes > 0 && space.free_bytes <= space.total_bytes);
@@ -581,6 +599,7 @@ async fn encryption_is_had_or_refused() {
         let (share, sent) = connect_as(SHARE, credentials(), require_encryption).await?;
         share.free_space().await?;
         let protection = protection(&sent);
+        assert_eq!(share.capabilities().protection, protection);
         assert_eq!(
             share.capabilities().encrypted,
             protection == Protection::Encrypted
@@ -599,7 +618,7 @@ async fn encryption_is_had_or_refused() {
         Encryption::Always if can_encrypt => (Ok(Protection::Encrypted), Ok(Protection::Encrypted)),
         Encryption::Always => (
             Err(ShareError::EncryptionUnavailable),
-            Err(ShareError::AccessDenied),
+            Err(ShareError::SessionRefused),
         ),
     };
     assert_eq!(asked, expected_asked);
@@ -610,24 +629,33 @@ async fn encryption_is_had_or_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the Samba rig"]
 async fn guests_are_let_in_or_refused() {
-    for user in ["Guest", ""] {
+    for (user, sign_in) in [("Guest", SignIn::Guest), ("", SignIn::Anonymous)] {
         let connect =
             async |encrypt| connect_as("public", Credentials::new(user, "", ""), encrypt).await;
         let answer = connect(false).await;
         if !guests() {
             let error = answer.map(drop).expect_err("a guest was let in");
             println!("CONNECTION guest {user:?}: {error:?}");
-            if user == "Guest" {
-                assert_eq!(error, ShareError::SignInRefused);
-            }
+            let expected = match (sign_in, anonymous()) {
+                (SignIn::Named | SignIn::Guest, _) => ShareError::SignInRefused,
+                (SignIn::Anonymous, Anonymous::NoShare) => ShareError::ShareNotFound,
+                (SignIn::Anonymous, Anonymous::NoSession) => ShareError::SessionRefused,
+                (SignIn::Anonymous, Anonymous::Encrypted) => ShareError::EncryptionRequired,
+                (SignIn::Anonymous, Anonymous::LetIn) => panic!("nobody was refused"),
+            };
+            assert_eq!(error, expected);
             continue;
         }
         let (share, sent) = answer.unwrap_or_else(|error| panic!("guest {user:?}: {error:?}"));
         let dir = own_folder(&share, "guests").await;
         scenarios::an_upload_appears_only_when_finished(&share, &dir).await;
         let protection = protection(&sent);
-        println!("CONNECTION guest {user:?}: {protection:?}");
-        assert_eq!(protection, Protection::Bare);
+        let capabilities = share.capabilities();
+        println!("CONNECTION guest {user:?}: {capabilities:?} {protection:?}");
+        assert_eq!(protection, Protection::Unprotected);
+        assert_eq!(capabilities.protection, Protection::Unprotected);
+        assert_eq!(capabilities.sign_in, sign_in);
+        assert!(!capabilities.encrypted);
         assert_eq!(
             connect(true).await.map(drop).err(),
             Some(ShareError::EncryptionUnavailable)
