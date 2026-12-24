@@ -7,6 +7,7 @@ mod framing;
 mod ops;
 #[cfg(test)]
 mod scripted;
+mod small;
 mod streams;
 mod work;
 

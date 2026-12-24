@@ -480,6 +480,20 @@ impl Server {
         self.reply(&to.header, status, &body).await;
     }
 
+    /// Whether the last request's message holds another one.
+    pub(super) fn has_more(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    /// Refuses what else the last request's message holds, as a server does
+    /// once a request that the others are related to has failed.
+    pub(super) async fn refuses_the_rest(&mut self, status: NtStatus) {
+        while self.has_more() {
+            let request = self.next().await;
+            self.refuse(&request, status).await;
+        }
+    }
+
     /// Expects a file to be opened, and opens it as `file`.
     pub(super) async fn opened(&mut self, file_id: FileId) -> CreateRequest {
         self.opened_with(file_id, 0).await

@@ -217,7 +217,52 @@ pub(crate) trait Engine: Send + Sync {
         mode: WorkOpen,
     ) -> Result<Box<dyn EngineWork>, ShareError>;
     /// Ends the session. Every later call is `ConnectionLost`.
+    /// The whole file, or `TooLarge` when it is over `cap` bytes.
+    async fn read_small(&self, path: &SharePath, cap: u32) -> Result<Vec<u8>, ShareError> {
+        read_by_steps(self, path, cap).await
+    }
+    /// Writes a new file and flushes it. After a failure that is not the
+    /// name's, the file is removed as far as the connection still allows it.
+    async fn write_small(&self, path: &SharePath, bytes: &[u8]) -> Result<(), ShareError> {
+        write_by_steps(self, path, bytes).await
+    }
     async fn close(&self);
+}
+
+pub(crate) async fn read_by_steps<E: Engine + ?Sized>(
+    engine: &E,
+    path: &SharePath,
+    cap: u32,
+) -> Result<Vec<u8>, ShareError> {
+    let mut file = engine.open_read(path).await?;
+    let size = file.size();
+    match u32::try_from(size) {
+        Ok(len) if len <= cap => file.read_at(0, len).await,
+        Ok(_) | Err(_) => Err(ShareError::TooLarge {
+            size,
+            cap: u64::from(cap),
+        }),
+    }
+}
+
+pub(crate) async fn write_by_steps<E: Engine + ?Sized>(
+    engine: &E,
+    path: &SharePath,
+    bytes: &[u8],
+) -> Result<(), ShareError> {
+    let mut file = engine.create_exclusive(path).await?;
+    let written = match file.write(bytes).await {
+        Ok(()) => file.finish().await.map(|_| ()),
+        Err(error) => {
+            file.abort().await;
+            Err(error)
+        }
+    };
+    if written.is_err() {
+        // The write's own failure is the answer, whatever this one says.
+        let _ = engine.remove_file(path).await;
+    }
+    written
 }
 
 #[async_trait]

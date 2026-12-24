@@ -367,15 +367,7 @@ impl Share {
     ///
     /// cancel: safe.
     pub async fn read_small(&self, path: &SharePath, cap: u32) -> Result<Vec<u8>, ShareError> {
-        let mut file = self.engine.open_read(path).await?;
-        let size = file.size();
-        match u32::try_from(size) {
-            Ok(len) if len <= cap => file.read_at(0, len).await,
-            Ok(_) | Err(_) => Err(ShareError::TooLarge {
-                size,
-                cap: u64::from(cap),
-            }),
-        }
+        self.engine.read_small(path, cap).await
     }
 
     /// Writes a new file and flushes it on the server. `AlreadyExists` when
@@ -384,19 +376,7 @@ impl Share {
     ///
     /// cancel: safe. Part of the file may stay.
     pub async fn write_small(&self, path: &SharePath, bytes: &[u8]) -> Result<(), ShareError> {
-        let mut file = self.engine.create_exclusive(path).await?;
-        let written = match file.write(bytes).await {
-            Ok(()) => file.finish().await.map(|_| ()),
-            Err(error) => {
-                file.abort().await;
-                Err(error)
-            }
-        };
-        if written.is_err() {
-            // The write's own failure is the answer, whatever this one says.
-            let _ = self.engine.remove_file(path).await;
-        }
-        written
+        self.engine.write_small(path, bytes).await
     }
 
     /// Writes a temporary file beside `path`, flushes it, and swaps it in with

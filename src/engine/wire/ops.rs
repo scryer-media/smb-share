@@ -21,11 +21,12 @@ use smb2::{
 };
 
 use super::copy::{CopyFiles, WireCopy};
+use super::small::Small;
 use super::streams::{self, WireListing, WireRead, WireWrite};
 use super::{WireEngine, cause, convert, work};
 use crate::engine::{
     Capabilities, Engine, EngineCopy, EngineRead, EngineWork, EngineWrite, Entry, FileIdentity,
-    ListCursor, Space,
+    ListCursor, Space, read_by_steps, write_by_steps,
 };
 use crate::error::{ResumeRefusal, ShareError};
 use crate::path::{NameRefused, SharePath};
@@ -87,7 +88,7 @@ impl WireEngine {
     }
 
     /// The path as a request carries it.
-    fn wire_path(&self, path: &SharePath) -> String {
+    pub(super) fn wire_path(&self, path: &SharePath) -> String {
         let encoded = encode_path(&path.to_string());
         if self.tree.is_dfs {
             format!("{}\\{}\\{encoded}", self.host, self.tree.share_name)
@@ -232,7 +233,7 @@ impl WireEngine {
         }
     }
 
-    fn request_itself(
+    pub(super) fn request_itself(
         &self,
         path: &SharePath,
         access: u32,
@@ -256,7 +257,7 @@ impl WireEngine {
 
     /// Why an open was refused: a link can be refused for its name, for being
     /// a folder's, or for its attributes, before anyone says it is a link.
-    async fn link_or(mut self, path: &SharePath, refused: ShareError) -> ShareError {
+    pub(super) async fn link_or(mut self, path: &SharePath, refused: ShareError) -> ShareError {
         let asks = matches!(
             refused,
             ShareError::AlreadyExists | ShareError::IsADirectory | ShareError::AccessDenied
@@ -396,13 +397,7 @@ impl WireEngine {
             name: self.wire_path(path),
             create_contexts: Vec::new(),
         };
-        match work::OpenFile::open(self.clone(), &request).await {
-            Ok((file, _)) => {
-                let _ = file.close().await;
-                false
-            }
-            Err(error) => error == ShareError::InUse,
-        }
+        matches!(self.touch(&request).await, Err(ShareError::InUse))
     }
 
     async fn mark_read_only(&mut self, path: &str, read_only: bool) -> Result<(), ShareError> {
@@ -436,7 +431,7 @@ pub(super) fn with_read_only(
     }))
 }
 
-fn is_link(attributes: FileAttributes) -> bool {
+pub(super) fn is_link(attributes: FileAttributes) -> bool {
     attributes.contains(FileAttributes::REPARSE_POINT)
 }
 
@@ -659,6 +654,33 @@ impl Engine for WireEngine {
         .await
     }
 
+    async fn read_small(&self, path: &SharePath, cap: u32) -> Result<Vec<u8>, ShareError> {
+        named(path, ShareError::IsADirectory)?;
+        let name = path.clone();
+        let read = self
+            .run(move |on| async move { on.read_whole(&name, cap).await })
+            .await?;
+        match read {
+            Small::Done(bytes) => Ok(bytes),
+            Small::BySteps => read_by_steps(self, path, cap).await,
+        }
+    }
+
+    async fn write_small(&self, path: &SharePath, bytes: &[u8]) -> Result<(), ShareError> {
+        named(path, ShareError::AlreadyExists)?;
+        if !self.takes_whole(path, bytes.len()) {
+            return write_by_steps(self, path, bytes).await;
+        }
+        let (name, data) = (path.clone(), bytes.to_vec());
+        let written = self
+            .run(move |mut on| async move { on.write_whole(&name, data).await })
+            .await?;
+        match written {
+            Small::Done(()) => Ok(()),
+            Small::BySteps => write_by_steps(self, path, bytes).await,
+        }
+    }
+
     async fn reopen_for_resume(
         &self,
         path: &SharePath,
@@ -679,16 +701,16 @@ impl Engine for WireEngine {
             }),
         );
         self.run(move |on| async move {
-            let itself = on
-                .clone()
-                .open_itself(&path, 0, SHARE_ALL, CreateDisposition::FileOpen)
-                .await;
-            match itself {
-                Ok((file, _)) => file.close().await?,
+            let itself = on.request_itself(&path, 0, SHARE_ALL, CreateDisposition::FileOpen);
+            match on.touch(&itself).await {
+                Ok(opened) if is_link(FileAttributes(opened.file_attributes)) => {
+                    return Err(ShareError::IsALink);
+                }
+                Ok(_) => {}
                 Err(ShareError::NotFound) => {
                     return Err(ShareError::ResumeRefused(ResumeRefusal::Missing));
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(on.link_or(&path, error).await),
             }
             // The library's writer opens by name, and would follow a link that
             // came since. It writes to the checkpoint's file or to none.
@@ -852,7 +874,7 @@ mod tests {
         let identity = FileIdentity { volume: 1, file: 1 };
         let (opened, asked) = tokio::join!(engine.reopen_for_resume(&name, 0, identity), async {
             let asked = server.opened_as(OPEN, 10, LINK).await;
-            assert_eq!(server.closed().await, OPEN);
+            assert_eq!(server.closed().await, FileId::SENTINEL);
             asked
         });
         assert_eq!(opened.err(), Some(ShareError::IsALink));
@@ -1050,11 +1072,12 @@ mod tests {
                     Some(true) => {
                         let request = server.next().await;
                         server.refuse(&request, NtStatus::SHARING_VIOLATION).await;
+                        server.refuses_the_rest(NtStatus::SHARING_VIOLATION).await;
                     }
                     Some(false) => {
                         let asked = server.opened(OPEN).await;
                         assert_eq!((asked.name.as_str(), asked.share_access.0), ("b", 0));
-                        assert_eq!(server.closed().await, OPEN);
+                        assert_eq!(server.closed().await, FileId::SENTINEL);
                     }
                     None => {}
                 }

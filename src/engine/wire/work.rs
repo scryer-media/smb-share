@@ -136,7 +136,7 @@ pub(super) async fn open(
 }
 
 impl WireEngine {
-    async fn ask(
+    pub(super) async fn ask(
         &self,
         command: Command,
         request: &dyn Pack,
@@ -154,7 +154,11 @@ impl WireEngine {
     }
 
     /// The body of a reply that says the request was done.
-    fn answer<T: Unpack>(&self, command: Command, reply: &Frame) -> Result<T, ShareError> {
+    pub(super) fn answer<T: Unpack>(
+        &self,
+        command: Command,
+        reply: &Frame,
+    ) -> Result<T, ShareError> {
         if reply.header.status != NtStatus::SUCCESS {
             return Err(convert::status(command, reply.header.status));
         }
@@ -197,7 +201,7 @@ impl WireEngine {
 
 /// How many bytes one request carries. As uploads do, no more than 512 KiB,
 /// and no more than half of what a server with a small window will ever fund.
-fn part_size(most: u32, ceiling: Option<u16>) -> u32 {
+pub(super) fn part_size(most: u32, ceiling: Option<u16>) -> u32 {
     fundable(most.min(UPLOAD_CHUNK_SIZE), ceiling)
 }
 
@@ -211,8 +215,45 @@ pub(super) fn fundable(most: u32, ceiling: Option<u16>) -> u32 {
 }
 
 /// The credits a request for `len` bytes costs.
-fn charge(len: u32) -> u16 {
+pub(super) fn charge(len: u32) -> u16 {
     u16::try_from(len.div_ceil(UNIT).max(1)).unwrap_or(u16::MAX)
+}
+
+pub(super) fn read_request(file_id: FileId, offset: u64, length: u32) -> ReadRequest {
+    ReadRequest {
+        padding: READ_DATA_OFFSET,
+        flags: 0,
+        length,
+        offset,
+        file_id,
+        minimum_count: 0,
+        channel: 0,
+        remaining_bytes: 0,
+        read_channel_info: Vec::new(),
+    }
+}
+
+pub(super) fn write_request(file_id: FileId, offset: u64, data: Vec<u8>) -> WriteRequest {
+    WriteRequest {
+        data_offset: WRITE_DATA_OFFSET,
+        offset,
+        file_id,
+        channel: 0,
+        remaining_bytes: 0,
+        write_channel_info_offset: 0,
+        write_channel_info_length: 0,
+        flags: 0,
+        data,
+    }
+}
+
+/// Whether the server wrote all that it was sent.
+pub(super) fn is_whole(sent: u32, wrote: u32) -> Result<(), ShareError> {
+    match wrote.cmp(&sent) {
+        std::cmp::Ordering::Equal => Ok(()),
+        std::cmp::Ordering::Less => Err(ShareError::ShortWrite { sent, wrote }),
+        std::cmp::Ordering::Greater => Err(ShareError::Malformed),
+    }
 }
 
 /// What a request takes of the window. More than its credits when the server
@@ -237,37 +278,27 @@ impl OpenFile {
     ) -> Result<(Self, CreateResponse), ShareError> {
         let reply = engine.ask(Command::Create, request, 1).await?;
         let opened: CreateResponse = engine.answer(Command::Create, &reply)?;
-        let file = Self {
+        Ok((Self::held(engine, opened.file_id), opened))
+    }
+
+    /// A file the server has just opened, for this to close.
+    pub(super) fn held(engine: WireEngine, id: FileId) -> Self {
+        Self {
             engine,
-            id: opened.file_id,
+            id,
             closing: AtomicBool::new(false),
-        };
-        Ok((file, opened))
+        }
     }
 
     async fn write(&self, offset: u64, data: Vec<u8>) -> Result<(), ShareError> {
         let sent = u32::try_from(data.len()).unwrap_or(u32::MAX);
-        let request = WriteRequest {
-            data_offset: WRITE_DATA_OFFSET,
-            offset,
-            file_id: self.id,
-            channel: 0,
-            remaining_bytes: 0,
-            write_channel_info_offset: 0,
-            write_channel_info_length: 0,
-            flags: 0,
-            data,
-        };
+        let request = write_request(self.id, offset, data);
         let reply = self
             .engine
             .ask(Command::Write, &request, charge(sent))
             .await?;
         let WriteResponse { count: wrote, .. } = self.engine.answer(Command::Write, &reply)?;
-        match wrote.cmp(&sent) {
-            std::cmp::Ordering::Equal => Ok(()),
-            std::cmp::Ordering::Less => Err(ShareError::ShortWrite { sent, wrote }),
-            std::cmp::Ordering::Greater => Err(ShareError::Malformed),
-        }
+        is_whole(sent, wrote)
     }
 
     /// Up to `len` bytes; fewer only at the end of the file.
@@ -279,17 +310,8 @@ impl OpenFile {
             if left == 0 {
                 return Ok(bytes);
             }
-            let request = ReadRequest {
-                padding: READ_DATA_OFFSET,
-                flags: 0,
-                length: left,
-                offset: offset.saturating_add(u64::from(have)),
-                file_id: self.id,
-                minimum_count: 0,
-                channel: 0,
-                remaining_bytes: 0,
-                read_channel_info: Vec::new(),
-            };
+            let at = offset.saturating_add(u64::from(have));
+            let request = read_request(self.id, at, left);
             let reply = self
                 .engine
                 .ask(Command::Read, &request, charge(left))
