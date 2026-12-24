@@ -5,7 +5,7 @@
 //! | case | arguments |
 //! | --- | --- |
 //! | `connect` | times |
-//! | `read` | path, bytes a read, readers, connections |
+//! | `read` | path, bytes a read, readers, connections, and the most to read ahead if not the default |
 //! | `work-read` | path, bytes a read |
 //! | `probe` | path, spots, bytes asked for at each, bytes fetched at least |
 //! | `upload` | path, length, bytes a write, `size` or `readback` |
@@ -39,8 +39,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use smb_share::{
-    ConnectOptions, Credentials, DialRefused, NamePolicy, ReadHandle, Share, ShareDial, SharePath,
-    ShareTarget, Stream, UploadOptions, Verify, WorkOpen,
+    ConnectOptions, Credentials, DialRefused, NamePolicy, ReadAhead, ReadHandle, Share, ShareDial,
+    SharePath, ShareTarget, Stream, UploadOptions, Verify, WorkOpen,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -386,12 +386,12 @@ where
     }
 }
 
-async fn read(rig: &Rig, from: &str, piece: u32, readers: u64, connections: u64) {
+async fn read(rig: &Rig, from: &str, piece: u32, readers: u64, connections: u64, ahead: ReadAhead) {
     let mut files = Vec::new();
     for _ in 0..connections {
         let share = rig.connect().await;
         for _ in 0..readers {
-            files.push(share.open_read(&path(from)).await.unwrap());
+            files.push(share.open_read_with(&path(from), ahead).await.unwrap());
         }
     }
     let size = files[0].size();
@@ -645,7 +645,15 @@ async fn run(case: &str, rig: &Rig, arguments: &[String]) {
             let share = rig.connect().await;
             eprintln!("{:?}", share.capabilities());
         }
-        "read" => read(rig, text(0), small_number(1), number(2), number(3)).await,
+        "read" => {
+            let ahead = match arguments.get(4) {
+                None => ReadAhead::default(),
+                Some(_) => ReadAhead::Sequential {
+                    limit: small_number(4),
+                },
+            };
+            read(rig, text(0), small_number(1), number(2), number(3), ahead).await;
+        }
         "work-read" => work_read(rig, text(0), small_number(1) as usize).await,
         "probe" => probe(rig, text(0), number(1), small_number(2), small_number(3)).await,
         "upload" => {
