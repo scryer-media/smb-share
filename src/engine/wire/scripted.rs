@@ -200,6 +200,11 @@ impl Server {
         self.waiting.is_empty() && self.stream.read_u8().await.is_err()
     }
 
+    /// The credits each answer grants from now on.
+    pub(super) fn set_grant(&mut self, grant: u16) {
+        self.grant = grant;
+    }
+
     async fn open_share(&mut self, script: Script) {
         self.greeted(script.dialect).await;
         self.signed_in(script.session).await;

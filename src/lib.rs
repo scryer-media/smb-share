@@ -29,6 +29,7 @@ mod work;
 
 pub use copy::{CopyAbort, CopyProgress, ServerCopy};
 pub use dial::{DialRefused, ShareDial, Stream};
+pub use engine::ahead::ReadAhead;
 #[cfg(feature = "test-support")]
 pub use engine::memory::MemoryShare;
 pub use engine::{

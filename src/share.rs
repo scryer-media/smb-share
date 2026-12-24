@@ -7,6 +7,7 @@ use tokio::sync::Mutex;
 
 use crate::copy::ServerCopy;
 use crate::dial::ShareDial;
+use crate::engine::ahead::ReadAhead;
 use crate::engine::{
     Capabilities, Engine, EngineRead, Entry, EntryKind, FileFacts, ListCursor, Space, wire,
 };
@@ -296,7 +297,19 @@ impl Share {
     ///
     /// cancel: safe.
     pub async fn open_read(&self, path: &SharePath) -> Result<ReadHandle, ShareError> {
-        let file = self.engine.open_read(path).await?;
+        self.open_read_with(path, ReadAhead::default()).await
+    }
+
+    /// The same, and says how far the handle reads ahead of its caller.
+    ///
+    /// cancel: safe.
+    pub async fn open_read_with(
+        &self,
+        path: &SharePath,
+        ahead: ReadAhead,
+    ) -> Result<ReadHandle, ShareError> {
+        let mut file = self.engine.open_read(path).await?;
+        file.set_ahead(ahead);
         Ok(ReadHandle {
             size: file.size(),
             file: Mutex::new(file),
@@ -450,6 +463,7 @@ impl Listing {
 /// One open file on the server. Others may rename or remove the file
 /// meanwhile, and the handle stays with it.
 pub struct ReadHandle {
+    /// Held for a whole call, which keeps overlapping ones in order.
     file: Mutex<Box<dyn EngineRead>>,
     size: u64,
 }
@@ -461,16 +475,29 @@ impl ReadHandle {
     }
 
     /// Up to `len` bytes from `offset`; fewer only at the end of the file. One
-    /// round trip unless `len` is over the server's largest read. Nothing is
-    /// read ahead. Overlapping calls take turns.
+    /// round trip unless `len` is over the server's largest read.
     ///
-    /// cancel: safe.
+    /// Calls that follow one another through the file are answered faster:
+    /// from the second on, the handle also asks for what comes next, as its
+    /// [`ReadAhead`] allows. A call for any other offset lets go of that and
+    /// asks for its own bytes only. A failure to read ahead is the answer of
+    /// the call that reaches it, and the call after that asks again.
+    ///
+    /// Bytes read ahead are as they were when they were asked for. After
+    /// [`facts`](Self::facts), or a call for another offset, none of those are
+    /// left.
+    ///
+    /// Overlapping calls take turns, so they are in order when they were made
+    /// in order.
+    ///
+    /// cancel: safe. The same call made again finds the bytes that came
+    /// meanwhile, and none are passed over.
     pub async fn read_at(&self, offset: u64, len: u32) -> Result<Vec<u8>, ShareError> {
         self.file.lock().await.read_at(offset, len).await
     }
 
     /// What the server says about the file now, whatever its name is by now.
-    /// Takes its turn with the reads.
+    /// Takes its turn with the reads, and lets go of what was read ahead.
     ///
     /// One round trip. The first call that needs a file's identity on a
     /// connection takes one more, to ask which volume the share is.
@@ -481,7 +508,7 @@ impl ReadHandle {
     }
 
     /// Closes the file and waits for the server's answer. Dropping the handle
-    /// closes it without waiting.
+    /// closes it without waiting. Either way nothing goes on reading ahead.
     ///
     /// cancel: safe.
     pub async fn close(self) {

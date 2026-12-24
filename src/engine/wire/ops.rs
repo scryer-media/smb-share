@@ -640,10 +640,7 @@ impl Engine for WireEngine {
                     CreateDisposition::FileOpen,
                 )
                 .await?;
-            Ok(Box::new(WireRead {
-                file,
-                size: opened.end_of_file,
-            }) as Box<dyn EngineRead>)
+            Ok(Box::new(WireRead::new(file, opened.end_of_file)) as Box<dyn EngineRead>)
         })
         .await
     }

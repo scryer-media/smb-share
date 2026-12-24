@@ -1,12 +1,14 @@
 //! An in-process share for tests: the same calls as a real one, and failures on demand.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 
+use super::ahead::{Ranges, ReadAhead, Window};
 use super::{
     Capabilities, Dialect, Engine, EngineCopy, EngineRead, EngineWork, EngineWrite, Entry,
     EntryKind, FileFacts, FileIdentity, ListCursor, ListSource, Protection, SignIn, Space,
@@ -75,6 +77,8 @@ impl MemoryShare {
                 fail_next_reserve: None,
                 drop_plan: None,
                 flip_at: None,
+                reads: 0,
+                read_fault: None,
             })),
         }
     }
@@ -127,6 +131,35 @@ impl MemoryShare {
     /// stays as it is.
     pub fn flip_on_read(&self, offset: u64) {
         lock(&self.state).flip_at = Some(offset);
+    }
+
+    /// How many requests the handles of [`Share::open_read`] have made, those that read ahead
+    /// among them. One request asks for at most 64 KiB.
+    pub fn read_requests(&self) -> u64 {
+        lock(&self.state).reads
+    }
+
+    /// The `nth` request of a [`ReadHandle`](crate::ReadHandle) from now on answers `error`; 1 is
+    /// the next. The requests of all handles count, and only the last of this and the two calls
+    /// below is in force.
+    pub fn fail_read(&self, nth: u32, error: ShareError) {
+        self.set_read_fault(nth, ReadFault::Fail(error));
+    }
+
+    /// The `nth` request of a [`ReadHandle`](crate::ReadHandle) from now on is answered with at
+    /// most `bytes` bytes, though the file goes on. 0 is taken as 1.
+    pub fn short_read(&self, nth: u32, bytes: u32) {
+        self.set_read_fault(nth, ReadFault::Short(bytes.max(1)));
+    }
+
+    /// Drops the connection as the `nth` request of a [`ReadHandle`](crate::ReadHandle) from now
+    /// on arrives.
+    pub fn lose_connection_before_read(&self, nth: u32) {
+        self.set_read_fault(nth, ReadFault::Lose);
+    }
+
+    fn set_read_fault(&self, nth: u32, fault: ReadFault) {
+        lock(&self.state).read_fault = Some((nth.max(1), fault));
     }
 
     /// Whether the share makes hard links. On at first.
@@ -292,6 +325,13 @@ struct DropPlan {
     tail: u64,
 }
 
+/// What the request of a read handle that is due meets.
+enum ReadFault {
+    Fail(ShareError),
+    Short(u32),
+    Lose,
+}
+
 enum CopyFault {
     Fail(ShareError),
     LoseBefore,
@@ -399,6 +439,10 @@ struct State {
     fail_next_reserve: Option<ShareError>,
     drop_plan: Option<DropPlan>,
     flip_at: Option<u64>,
+    /// The requests of read handles so far.
+    reads: u64,
+    /// How many of those from now, and what happens then.
+    read_fault: Option<(u32, ReadFault)>,
 }
 
 impl State {
@@ -880,6 +924,33 @@ impl State {
         Ok(())
     }
 
+    /// One request of a read handle, as the knobs have it.
+    fn answer_read(
+        &mut self,
+        connection: u64,
+        id: u64,
+        offset: u64,
+        len: u32,
+    ) -> Result<Vec<u8>, ShareError> {
+        self.reads += 1;
+        let fault = match self.read_fault.take() {
+            Some((nth, fault)) if nth > 1 => {
+                self.read_fault = Some((nth - 1, fault));
+                None
+            }
+            due => due.map(|(_, fault)| fault),
+        };
+        match fault {
+            Some(ReadFault::Fail(error)) => Err(error),
+            Some(ReadFault::Lose) => {
+                self.lose(connection, 0);
+                Err(ShareError::ConnectionLost)
+            }
+            Some(ReadFault::Short(bytes)) => self.read(id, offset, len.min(bytes)),
+            None => self.read(id, offset, len),
+        }
+    }
+
     fn read(&mut self, id: u64, offset: u64, len: u32) -> Result<Vec<u8>, ShareError> {
         let bytes = &self.file(id)?.bytes;
         let end = offset.saturating_add(u64::from(len)).min(len_of(bytes));
@@ -1128,9 +1199,13 @@ impl Engine for MemoryEngine {
         let mut state = self.0.state()?;
         let id = state.not_a_link(state.find(path)?)?;
         let size = len_of(&state.readable_file(id)?.bytes);
+        let opened = Opened {
+            link: self.0.clone(),
+            node: id,
+        };
         Ok(Box::new(MemoryRead {
             file: self.0.hold(&mut state, id)?,
-            size,
+            window: Window::new(opened, size),
         }))
     }
 
@@ -1278,26 +1353,80 @@ impl ListSource for MemoryListing {
     }
 }
 
+/// The file of a reader, which its requests do not keep open.
+struct Opened {
+    link: Link,
+    node: u64,
+}
+
+impl Ranges for Opened {
+    type Room = ();
+
+    fn alive(&self) -> Result<(), ShareError> {
+        self.link.state().map(drop)
+    }
+
+    fn largest(&self) -> u32 {
+        MAX_TRANSFER
+    }
+
+    fn room(&self, _len: u32) -> Option<()> {
+        Some(())
+    }
+
+    fn read(
+        &self,
+        offset: u64,
+        len: u32,
+    ) -> impl Future<Output = Result<Vec<u8>, ShareError>> + Send + 'static {
+        let (link, node) = (self.link.clone(), self.node);
+        async move {
+            // As the real one does, asks again for what a reply left out.
+            let mut bytes = Vec::new();
+            loop {
+                let have = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                let left = len.saturating_sub(have);
+                if left == 0 {
+                    return Ok(bytes);
+                }
+                let at = offset.saturating_add(u64::from(have));
+                let read = link.state()?.answer_read(link.connection, node, at, left)?;
+                if read.is_empty() {
+                    return Ok(bytes);
+                }
+                bytes.extend_from_slice(&read);
+            }
+        }
+    }
+}
+
 struct MemoryRead {
     file: Handle,
-    size: u64,
+    window: Window<Opened>,
 }
 
 #[async_trait]
 impl EngineRead for MemoryRead {
     fn size(&self) -> u64 {
-        self.size
+        self.window.size()
+    }
+
+    fn set_ahead(&mut self, ahead: ReadAhead) {
+        self.window.set_ahead(ahead);
     }
 
     async fn read_at(&mut self, offset: u64, len: u32) -> Result<Vec<u8>, ShareError> {
-        self.file.link.state()?.read(self.file.node, offset, len)
+        self.window.read_at(offset, len).await
     }
 
     async fn facts(&mut self) -> Result<FileFacts, ShareError> {
+        self.window.forget();
         self.file.link.state()?.facts(self.file.node)
     }
 
-    async fn close(self: Box<Self>) {}
+    async fn close(self: Box<Self>) {
+        self.window.stop().await;
+    }
 }
 
 struct MemoryWrite {

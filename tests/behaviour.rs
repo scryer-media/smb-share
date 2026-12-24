@@ -9,8 +9,8 @@ use scenarios::{
     read_all, read_work, resume_and_finish, upload_to_checkpoint, work,
 };
 use smb_share::{
-    Checkpoint, Command, CopyAbort, EntryKind, MemoryShare, Placement, Prefer, Share, ShareError,
-    SharePath, SparseFiles, VerifyFailure, WorkOpen,
+    Checkpoint, Command, CopyAbort, EntryKind, MemoryShare, Placement, Prefer, ReadAhead,
+    ReadHandle, Share, ShareError, SharePath, SparseFiles, VerifyFailure, WorkOpen,
 };
 
 const ROOM: u64 = 64 * 1024 * 1024;
@@ -800,5 +800,151 @@ async fn a_checkpoint_that_does_not_decode_is_an_error() {
             Checkpoint::from_bytes(bytes).err(),
             Some(ShareError::CheckpointUnreadable)
         );
+    }
+}
+
+/// What one request of a read handle brings at most.
+const PIECE: u32 = 64 * 1024;
+
+/// A file of 40 pieces, and what it holds.
+async fn long_file(share: &Share, dir: &SharePath) -> (SharePath, Vec<u8>) {
+    let (file, bytes) = (at(dir, "long"), pattern(40 * PIECE as usize, 21));
+    let mut upload = share.upload(&file, PLAIN).await.expect("start");
+    upload.write(&bytes).await.expect("write");
+    upload.finish().await.expect("finish");
+    (file, bytes)
+}
+
+fn piece(number: usize) -> std::ops::Range<usize> {
+    number * PIECE as usize..(number + 1) * PIECE as usize
+}
+
+/// Reads piece after piece from `from` until one fails or is not whole.
+/// Returns what came, and the failure.
+async fn read_on(reader: &ReadHandle, from: usize) -> (Vec<u8>, Option<ShareError>) {
+    let mut all = Vec::new();
+    loop {
+        let offset = (piece(from).start + all.len()) as u64;
+        match reader.read_at(offset, PIECE).await {
+            Ok(read) => {
+                all.extend_from_slice(&read);
+                if read.len() < PIECE as usize {
+                    return (all, None);
+                }
+            }
+            Err(error) => return (all, Some(error)),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_short_reply_leaves_no_gap_in_a_file_read_in_order() {
+    let (memory, share, dir) = fresh().await;
+    let (file, bytes) = long_file(&share, &dir).await;
+    for nth in [1, 2, 3, 9, 40] {
+        memory.short_read(nth, 1000);
+        assert!(read_all(&share, &file).await == bytes, "request {nth}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_request_answers_for_its_own_bytes_once() {
+    let (memory, share, dir) = fresh().await;
+    let (file, bytes) = long_file(&share, &dir).await;
+    for nth in [1, 2, 3, 9, 40] {
+        let reader = share.open_read(&file).await.expect("open");
+        memory.fail_read(nth, ShareError::AccessDenied);
+        let (read, failed) = read_on(&reader, 0).await;
+        let failed_at = nth as usize - 1;
+        assert!(read == bytes[..piece(failed_at).start], "request {nth}");
+        assert_eq!(failed, Some(ShareError::AccessDenied));
+        let (read, failed) = read_on(&reader, failed_at).await;
+        assert!(read == bytes[piece(failed_at).start..], "request {nth}");
+        assert_eq!(failed, None);
+        reader.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_connection_lost_while_reading_ahead_is_lost_for_the_reader() {
+    let (memory, share, dir) = fresh().await;
+    let (file, bytes) = long_file(&share, &dir).await;
+    let reader = share.open_read(&file).await.expect("open");
+    memory.lose_connection_before_read(9);
+    let (read, failed) = read_on(&reader, 0).await;
+    assert!(read.len() < piece(9).start && read == bytes[..read.len()]);
+    assert_eq!(failed, Some(ShareError::ConnectionLost));
+    assert_eq!(reader.read_at(0, 1).await, Err(ShareError::ConnectionLost));
+    every_call_says_the_connection_is_lost(&share, &dir).await;
+    assert!(read_all(&memory.share(), &file).await == bytes);
+}
+
+#[tokio::test]
+async fn a_file_cut_under_its_reader_ends_early() {
+    let (_memory, share, dir) = fresh().await;
+    let (file, bytes) = long_file(&share, &dir).await;
+    let reader = share.open_read(&file).await.expect("open");
+    for number in 0..4 {
+        let read = reader.read_at(piece(number).start as u64, PIECE).await;
+        assert!(read.expect("read") == bytes[piece(number)]);
+    }
+    let cut = share
+        .open_work(&file, WorkOpen::Existing)
+        .await
+        .expect("open to cut");
+    let left = piece(20).start as u64 + 10;
+    cut.set_len(left).await.expect("cut");
+    cut.close().await.expect("close");
+    let (read, failed) = read_on(&reader, 4).await;
+    assert!(read == bytes[piece(4).start..left as usize]);
+    assert_eq!(failed, None);
+    assert_eq!(reader.read_at(left, PIECE).await, Ok(Vec::new()));
+}
+
+#[tokio::test]
+async fn facts_let_go_of_what_was_read_ahead() {
+    let (_memory, share, dir) = fresh().await;
+    let (file, bytes) = long_file(&share, &dir).await;
+    let reader = share.open_read(&file).await.expect("open");
+    for number in 0..4 {
+        let read = reader.read_at(piece(number).start as u64, PIECE).await;
+        assert!(read.expect("read") == bytes[piece(number)]);
+    }
+    let writer = work(&share, &file, WorkOpen::Existing).await;
+    let new = vec![0xA5; PIECE as usize];
+    let at = piece(4).start as u64;
+    writer.write_at(at, &new).await.expect("write");
+    writer.close().await.expect("close");
+    reader.facts().await.expect("facts");
+    assert!(reader.read_at(at, PIECE).await.expect("read") == new);
+}
+
+#[tokio::test]
+async fn calls_here_and_there_make_one_request_each() {
+    let (memory, share, dir) = fresh().await;
+    let (file, bytes) = long_file(&share, &dir).await;
+    let reader = share.open_read(&file).await.expect("open");
+    let before = memory.read_requests();
+    for step in 0..160 {
+        let offset = step * 700_001 % (bytes.len() - 5200);
+        let read = reader.read_at(offset as u64, 5200).await.expect("read");
+        assert!(read == bytes[offset..offset + 5200]);
+    }
+    assert_eq!(memory.read_requests() - before, 160);
+}
+
+#[tokio::test]
+async fn an_exact_reader_makes_no_request_of_its_own() {
+    let (memory, share, dir) = fresh().await;
+    let (file, bytes) = long_file(&share, &dir).await;
+    let reader = share
+        .open_read_with(&file, ReadAhead::Exact)
+        .await
+        .expect("open");
+    let before = memory.read_requests();
+    for number in 0..10 {
+        let read = reader.read_at(piece(number).start as u64, PIECE).await;
+        assert!(read.expect("read") == bytes[piece(number)]);
+        assert_eq!(memory.read_requests() - before, number as u64 + 1);
     }
 }

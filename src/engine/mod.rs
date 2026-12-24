@@ -4,11 +4,13 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 
+use self::ahead::ReadAhead;
 use crate::copy::CopyAbort;
 use crate::error::ShareError;
 use crate::path::{ShareName, SharePath};
 use crate::work::WorkOpen;
 
+pub(crate) mod ahead;
 #[cfg(feature = "test-support")]
 pub(crate) mod memory;
 pub(crate) mod wire;
@@ -200,8 +202,11 @@ pub(crate) trait Engine: Send + Sync {
 pub(crate) trait EngineRead: Send {
     /// The file's length when it was opened.
     fn size(&self) -> u64;
+    /// How far to read ahead from now on. The default until this is called.
+    fn set_ahead(&mut self, ahead: ReadAhead);
     /// Up to `len` bytes from `offset`; fewer only at the end of the file.
     async fn read_at(&mut self, offset: u64, len: u32) -> Result<Vec<u8>, ShareError>;
+    /// Bytes read after this are asked for after it.
     async fn facts(&mut self) -> Result<FileFacts, ShareError>;
     async fn close(self: Box<Self>);
 }

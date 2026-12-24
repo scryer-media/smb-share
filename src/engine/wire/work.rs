@@ -37,8 +37,9 @@ use crate::work::WorkOpen;
 
 /// The bytes one credit pays for.
 const UNIT: u32 = 64 * 1024;
-/// What all the work files of a connection may have in flight, in credits:
-/// 16 MiB, which is 32 parts of the largest size.
+/// What all the work files and the readers of a connection may have in flight,
+/// in credits: 16 MiB, which is 32 parts of the largest size. A reader's one
+/// request for what its caller waits for goes out whether or not there is room.
 pub(super) const WINDOW: usize = 256;
 /// The most parts one call has in flight or waiting to be collected.
 const PARTS: usize = 32;
@@ -178,6 +179,19 @@ impl WireEngine {
             .map_err(|_| ShareError::ConnectionLost)?;
         self.alive()?;
         Ok((len, permit))
+    }
+
+    /// Room for a request that may as well be sent later, when both the
+    /// window and the credits on hand have it now. Taken without a wait, so
+    /// nothing waits here for what a reader holds itself.
+    pub(super) fn room_now(&self, len: u32) -> Option<OwnedSemaphorePermit> {
+        let charge = charge(len);
+        if self.conn.credits() < charge {
+            return None;
+        }
+        Arc::clone(&self.window)
+            .try_acquire_many_owned(cost(charge, self.conn.credit_ceiling()))
+            .ok()
     }
 }
 
