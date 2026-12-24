@@ -14,6 +14,10 @@ in_container() { "$engine" exec -i "$container" "$@"; }
 
 start() {
   variant "$1"
+  if "$engine" container exists "$container"; then
+    echo "$container is there already: down.sh $name removes it" >&2
+    exit 1
+  fi
   "$engine" build --build-arg "ALPINE=$alpine" -t "$image" "$here"
 
   rm -f "$pass_file"
