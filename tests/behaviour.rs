@@ -403,6 +403,46 @@ async fn read_back_catches_a_flipped_byte() {
 }
 
 #[tokio::test]
+async fn read_back_asks_for_every_byte_once_and_for_the_rest_of_a_short_reply() {
+    let bytes = pattern(20 * PIECE as usize + 9, 1);
+    for (short, requests) in [(None, 21), (Some(1), 22), (Some(5), 22), (Some(20), 22)] {
+        let (memory, share, dir) = fresh().await;
+        let dest = at(&dir, "file");
+        let mut upload = share.upload(&dest, READ_BACK).await.expect("start");
+        upload.write(&bytes).await.expect("write");
+        if let Some(nth) = short {
+            memory.short_read(nth, 1000);
+        }
+        upload.finish().await.expect("finish");
+        assert_eq!(memory.read_requests(), requests, "{short:?}");
+        assert!(read_all(&share, &dest).await == bytes);
+    }
+}
+
+#[tokio::test]
+async fn read_back_that_fails_part_way_says_why() {
+    let bytes = pattern(20 * PIECE as usize + 9, 1);
+    for nth in [1, 2, 7, 21] {
+        let (memory, share, dir) = fresh().await;
+        let dest = at(&dir, "file");
+        let mut upload = share.upload(&dest, READ_BACK).await.expect("start");
+        upload.write(&bytes).await.expect("write");
+        memory.fail_read(nth, ShareError::AccessDenied);
+        assert_eq!(upload.finish().await.err(), Some(ShareError::AccessDenied));
+        assert_eq!(names(&share, &dir).await, Vec::<String>::new());
+
+        let mut upload = share.upload(&dest, READ_BACK).await.expect("start");
+        upload.write(&bytes).await.expect("write");
+        memory.lose_connection_before_read(nth);
+        assert_eq!(
+            upload.finish().await.err(),
+            Some(ShareError::ConnectionLost)
+        );
+        assert_eq!(memory.share().stat(&dest).await, Err(ShareError::NotFound));
+    }
+}
+
+#[tokio::test]
 async fn read_back_leaves_what_a_replacing_upload_would_have_replaced() {
     let (memory, share, dir) = fresh().await;
     let dest = at(&dir, "file");

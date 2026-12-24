@@ -11,8 +11,10 @@ use crate::path::{NamePolicy, ShareName, SharePath};
 
 /// How many temporary names are tried before giving up.
 const TEMP_NAMES: u64 = 1024;
-/// How much is hashed before other tasks get a turn.
-const HASH_STEP: usize = 1024 * 1024;
+/// How much is hashed before other tasks get a turn, and how much one read
+/// asks for on the way there. Several of those are in flight at once, so
+/// larger ones would only take more memory.
+const HASH_STEP: u32 = 1024 * 1024;
 
 /// How an upload ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,15 +377,16 @@ async fn hash_prefix(
     Ok(hash)
 }
 
-/// Hashes the file's first `end` bytes, one server read at a time. Returns how
-/// many there were.
+/// Hashes the file's first `end` bytes in order. They are read ahead of the
+/// hash as [`ReadAhead`](crate::ReadAhead) has it by default. Returns how many
+/// there were.
 async fn hash_range(
     engine: &dyn Engine,
     path: &SharePath,
     end: u64,
     hash: &mut digest::Context,
 ) -> Result<u64, ShareError> {
-    let step = engine.capabilities().max_read.max(1);
+    let step = engine.capabilities().max_read.clamp(1, HASH_STEP);
     let mut file = engine.open_read(path).await?;
     let mut at = 0_u64;
     while at < end {
@@ -393,10 +396,8 @@ async fn hash_range(
             break;
         }
         at = at.saturating_add(len_of(&piece));
-        for part in piece.chunks(HASH_STEP) {
-            hash.update(part);
-            tokio::task::yield_now().await;
-        }
+        hash.update(&piece);
+        tokio::task::yield_now().await;
     }
     // Waited for, so the file is free to be opened for writing or renamed.
     file.close().await;
