@@ -20,6 +20,7 @@ for each in $wanted; do
     yes) only= ;;
     no) only='encryption_is_had_or_refused guests_are_let_in_or_refused' ;;
   esac
+  put_read_only_file
   (cd "$repo" &&
     SMB_SHARE_ADDR=127.0.0.1:$port \
     SMB_SHARE_PASS_FILE=$pass_file \

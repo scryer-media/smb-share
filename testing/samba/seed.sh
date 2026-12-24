@@ -2,9 +2,6 @@
 # Runs in the container, as the user of the shares.
 set -eu
 
-mkdir /share/seed
-echo bytes > /share/seed/read-only
-
 # 5 GiB and 16 bytes, sparse: a marker just past 4 GiB and another at the very end.
 mkdir /share/large
 truncate -s 5368709136 /share/large/file

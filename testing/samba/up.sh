@@ -10,8 +10,6 @@ set -eu
 
 . "$(dirname "$0")/variants.sh"
 
-in_container() { "$engine" exec -i "$container" "$@"; }
-
 start() {
   variant "$1"
   if "$engine" container exists "$container"; then
@@ -39,12 +37,7 @@ start() {
   done
 
   "$engine" exec -u rig "$container" sh /etc/samba/seed.sh
-  # Sets the read-only attribute as a client does, since the server keeps it in its own form.
-  # Where no client can open a share, there is nobody to set it for.
-  if [ "$opens" = yes ]; then
-    { echo "username = rig"; printf 'password = '; cat "$pass_file"; echo; } |
-      in_container smbclient //127.0.0.1/media -A /dev/stdin -c 'setmode seed/read-only +r'
-  fi
+  put_read_only_file
 
   echo "$container is up on 127.0.0.1:$port, Samba $(in_container smbd --version < /dev/null)"
 }

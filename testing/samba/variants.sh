@@ -40,6 +40,20 @@ variant() {
   pass_file=$pass_dir/$1.pass
 }
 
+in_container() { "$engine" exec -i "$container" "$@"; }
+
+# A test clears the attribute and removes the file, so each run needs it put back.
+put_read_only_file() {
+  "$engine" exec -u rig "$container" \
+    sh -c 'mkdir -p /share/seed && cd /share/seed && rm -f read-only && echo bytes > read-only'
+  # Sets the read-only attribute as a client does, since the server keeps it in its own form.
+  # Where no client can open a share, there is nobody to set it for.
+  if [ "$opens" = yes ]; then
+    { echo "username = rig"; printf 'password = '; cat "$pass_file"; echo; } |
+      in_container smbclient //127.0.0.1/media -A /dev/stdin -c 'setmode seed/read-only +r'
+  fi
+}
+
 engine=${CONTAINER_ENGINE:-podman}
 here=$(cd "$(dirname "$0")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
