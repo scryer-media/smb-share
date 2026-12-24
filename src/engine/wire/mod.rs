@@ -69,6 +69,11 @@ async fn sign_in(
     if let Err(error) = conn.negotiate().await {
         return Err(cause(&conn, &fault, error));
     }
+    let params = conn.params().ok_or(ShareError::Malformed)?;
+    // Refused before the sign-in goes out: nothing after it could encrypt.
+    if options.require_encryption && !dialect(params.dialect).can_encrypt() {
+        return Err(ShareError::EncryptionUnavailable);
+    }
     if let Err(error) = Session::setup(
         &mut conn,
         credentials.user(),
@@ -192,5 +197,33 @@ fn dialect(dialect: smb2::types::Dialect) -> Dialect {
         smb2::types::Dialect::Smb3_0 => Dialect::Smb3_0,
         smb2::types::Dialect::Smb3_0_2 => Dialect::Smb3_0_2,
         smb2::types::Dialect::Smb3_1_1 => Dialect::Smb3_1_1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use smb2::types::Dialect as WireDialect;
+
+    use super::scripted::{Script, connecting};
+    use super::*;
+
+    const REQUIRED: ConnectOptions = ConnectOptions {
+        require_encryption: true,
+        max_frame_bytes: 16 * 1024 * 1024,
+    };
+
+    #[tokio::test]
+    async fn no_sign_in_is_sent_where_encryption_is_required_and_there_is_none() {
+        for dialect in [WireDialect::Smb2_0_2, WireDialect::Smb2_1] {
+            let script = Script {
+                dialect,
+                user: "user",
+                ..Script::default()
+            };
+            let (connecting, mut server) = connecting(script, REQUIRED);
+            let (refused, ()) = tokio::join!(connecting, server.greeted(dialect));
+            assert_eq!(refused.err(), Some(ShareError::EncryptionUnavailable));
+            assert!(server.hears_no_more().await, "{dialect:?}");
+        }
     }
 }

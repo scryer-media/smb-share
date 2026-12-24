@@ -45,6 +45,16 @@ pub enum Dialect {
     Smb3_1_1,
 }
 
+impl Dialect {
+    /// Whether the version has encryption at all.
+    pub(crate) fn can_encrypt(self) -> bool {
+        match self {
+            Self::Smb2_0_2 | Self::Smb2_1 => false,
+            Self::Smb3_0 | Self::Smb3_0_2 | Self::Smb3_1_1 => true,
+        }
+    }
+}
+
 /// Room on the share, as the signed-in account sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Space {

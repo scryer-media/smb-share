@@ -1,6 +1,7 @@
 //! The server's end of a connection, for tests that decide each answer.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -27,6 +28,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 use super::{WireEngine, connect};
 use crate::dial::{DialRefused, ShareDial, Stream};
+use crate::error::ShareError;
 use crate::share::ConnectOptions;
 use crate::target::{Credentials, ShareTarget};
 
@@ -52,6 +54,11 @@ pub(super) struct Script {
     pub(super) grant: u16,
     /// What the file system says it can do, or the status that refuses to.
     pub(super) file_system: Result<u32, NtStatus>,
+    pub(super) dialect: Dialect,
+    /// The name the client signs in with.
+    pub(super) user: &'static str,
+    /// What the server says about the session.
+    pub(super) session: SessionFlags,
 }
 
 impl Default for Script {
@@ -59,6 +66,11 @@ impl Default for Script {
         Self {
             grant: 512,
             file_system: Ok(0),
+            dialect: Dialect::Smb3_1_1,
+            // A guest session is the one kind that needs no keys on the
+            // server's side.
+            user: "Guest",
+            session: SessionFlags(SessionFlags::IS_GUEST),
         }
     }
 }
@@ -92,18 +104,45 @@ pub(super) struct Server {
 
 /// A share open on a scripted server, with every request so far answered.
 pub(super) async fn connected(script: Script) -> (WireEngine, Server) {
+    let (connecting, mut server) = connecting(script, ConnectOptions::default());
+    let (engine, ()) = tokio::join!(connecting, server.open_share(script));
+    (engine.expect("the share opens"), server)
+}
+
+/// A client on its way to a scripted server, which answers when it is told to.
+pub(super) fn connecting(
+    script: Script,
+    options: ConnectOptions,
+) -> (impl Future<Output = Result<WireEngine, ShareError>>, Server) {
+    let (near, server) = dialled(script.grant);
+    let connecting = async move {
+        let credentials = Credentials::new(script.user, "", "");
+        connect(&near, &target(), &credentials, options).await
+    };
+    (connecting, server)
+}
+
+/// Both ends of a connection on which nothing is said yet.
+pub(super) fn dialled(grant: u16) -> (Near, Server) {
     let (near, far) = tokio::io::duplex(PIPE);
-    let mut server = Server {
+    let server = Server {
         stream: far,
-        grant: script.grant,
+        grant,
         waiting: VecDeque::new(),
     };
-    let (engine, ()) = tokio::join!(sign_in(near), server.open_share(script.file_system));
-    (engine, server)
+    (Near(Mutex::new(Some(near))), server)
+}
+
+pub(super) fn target() -> ShareTarget {
+    ShareTarget {
+        host: "server".to_owned(),
+        port: 445,
+        share: "share".to_owned(),
+    }
 }
 
 /// Hands out the client's end of the connection, once.
-struct Near(Mutex<Option<DuplexStream>>);
+pub(super) struct Near(Mutex<Option<DuplexStream>>);
 
 #[async_trait]
 impl ShareDial for Near {
@@ -111,24 +150,6 @@ impl ShareDial for Near {
         let stream = self.0.lock().unwrap().take();
         Ok(Box::new(stream.expect("one dial")))
     }
-}
-
-async fn sign_in(stream: DuplexStream) -> WireEngine {
-    let target = ShareTarget {
-        host: "server".to_owned(),
-        port: 445,
-        share: "share".to_owned(),
-    };
-    // A guest session is the one kind that needs no keys on the server's side.
-    let guest = Credentials::new("Guest", "", "");
-    connect(
-        &Near(Mutex::new(Some(stream))),
-        &target,
-        &guest,
-        ConnectOptions::default(),
-    )
-    .await
-    .expect("the share opens")
 }
 
 fn parse<T: Unpack>(body: &[u8]) -> T {
@@ -146,14 +167,15 @@ impl Pack for Echoed {
 }
 
 impl Server {
-    async fn open_share(&mut self, file_system: Result<u32, NtStatus>) {
+    /// Expects a client's first request, and agrees on this dialect.
+    pub(super) async fn greeted(&mut self, dialect: Dialect) {
         let hello = self.next().await;
         assert!(matches!(hello.asked, Asked::Negotiate));
         self.answer(
             &hello,
             &NegotiateResponse {
                 security_mode: SecurityMode::new(SecurityMode::SIGNING_ENABLED),
-                dialect_revision: Dialect::Smb3_1_1,
+                dialect_revision: dialect,
                 server_guid: Guid {
                     data1: 1,
                     data2: 2,
@@ -171,7 +193,16 @@ impl Server {
             },
         )
         .await;
-        self.signed_in().await;
+    }
+
+    /// Whether the client closes the connection with nothing more to say.
+    pub(super) async fn hears_no_more(&mut self) -> bool {
+        self.waiting.is_empty() && self.stream.read_u8().await.is_err()
+    }
+
+    async fn open_share(&mut self, script: Script) {
+        self.greeted(script.dialect).await;
+        self.signed_in(script.session).await;
         let tree = self.next().await;
         assert!(matches!(tree.asked, Asked::TreeConnect));
         self.answer(
@@ -191,7 +222,7 @@ impl Server {
             panic!("not a question about the file system");
         };
         assert_eq!(asked.info_type, InfoType::Filesystem);
-        match file_system {
+        match script.file_system {
             Ok(flags) => {
                 let mut output_buffer = flags.to_le_bytes().to_vec();
                 output_buffer.extend_from_slice(&255u32.to_le_bytes());
@@ -204,18 +235,23 @@ impl Server {
         self.closed().await;
     }
 
-    async fn signed_in(&mut self) {
+    /// Expects a sign-in, and accepts it with these flags.
+    pub(super) async fn signed_in(&mut self, flags: SessionFlags) {
         let mut challenge = b"NTLMSSP\0".to_vec();
         challenge.extend_from_slice(&2u32.to_le_bytes());
         challenge.extend_from_slice(&[0; 20]);
-        for (status, flags, security_buffer) in [
-            (NtStatus::MORE_PROCESSING_REQUIRED, 0, challenge),
-            (NtStatus::SUCCESS, SessionFlags::IS_GUEST, Vec::new()),
+        for (status, session_flags, security_buffer) in [
+            (
+                NtStatus::MORE_PROCESSING_REQUIRED,
+                SessionFlags(0),
+                challenge,
+            ),
+            (NtStatus::SUCCESS, flags, Vec::new()),
         ] {
             let request = self.next().await;
             assert!(matches!(request.asked, Asked::SessionSetup));
             let body = SessionSetupResponse {
-                session_flags: SessionFlags(flags),
+                session_flags,
                 security_buffer,
             };
             self.reply(&request.header, status, &body).await;
