@@ -1,0 +1,67 @@
+# cargo-nextest takes this profile on its own when it runs under Miri.
+[profile.default-miri]
+# Miri runs no C, so everything that reaches AWS-LC is left out. That is every
+# upload, whose temporary name is a hash, every WS-Discovery run, whose message
+# ids are, and every test with a scripted server, which signs in. What is
+# listed is what is left out, so a new test runs unless it is added here.
+#
+# Also left out: the tests that need the Samba rig, those that read this
+# crate's source files, and those that are too slow to interpret because they
+# parse a message again for each of its bytes or move many mebibytes.
+default-filter = '''
+not (
+  binary(wire)
+  | (kind(lib) & (
+      test(/^tests::/)
+      | test(/every_prefix/)
+      | test(=engine::ahead::tests::a_whole_file_comes_in_order_and_nothing_past_its_end_is_asked_for)
+      | test(=upload::tests::a_destination_always_gets_the_same_first_temporary_name)
+      | (
+          test(/^engine::wire::(tests|copy|ops|small|streams|work)::/)
+          - test(=engine::wire::ops::tests::a_name_is_sent_with_its_length_in_bytes)
+          - test(=engine::wire::work::tests::what_is_in_flight_stays_inside_what_the_server_funds)
+          - test(/^engine::wire::streams::tests::.*time/)
+        )
+    ))
+  | (binary(discovery) & (
+      test(=unreadable_datagrams_are_counted_and_passed_over)
+      | test(=windows_is_found_and_then_named)
+      | test(=a_server_that_leaves_out_its_address_is_asked_for_it_once)
+      | test(=a_hostile_address_leaves_the_server_without_a_name)
+      | test(=only_computers_that_answer_this_run_are_reported)
+      | test(=an_announcement_is_enough)
+      | test(=both_protocols_make_one_server)
+      | test(=a_dropped_call_loses_nothing_and_repeats_nothing)
+      | test(=a_resend_asks_again_and_reports_only_news)
+      | test(=metadata_requests_are_bounded_and_failures_are_counted)
+    ))
+  | (binary(behaviour) & (
+      test(/upload/)
+      | test(/read_back/)
+      | test(=finish_never_overwrites)
+      | test(=a_file_being_written_is_in_use)
+      | test(=a_resume_is_refused_when_the_file_is_not_the_one)
+      | test(=abort_removes_the_temporary_file)
+      | test(=server_copy_makes_another_file)
+      | test(=a_copy_is_made_in_steps)
+      | test(=write_small_replacing_swaps_in)
+      | test(=reads_return_the_range_asked_for)
+      | test(=paths_that_make_no_sense_are_refused)
+      | test(=overlapping_calls_do_not_mix)
+      | test(=what_was_removed_before_a_failure_stays_removed)
+      | test(=a_length_that_differs_fails_the_check)
+      | test(=a_lost_connection_ends_open_files_and_listings_too)
+      | test(=closing_one_handle_ends_the_session_for_all_of_them)
+      | test(=running_out_of_room_is_no_room)
+      | test(=a_failed_small_write_leaves_nothing)
+      | test(=a_read_only_file_is_not_replaced)
+      | test(=a_short_reply_leaves_no_gap_in_a_file_read_in_order)
+      | test(=a_failed_request_answers_for_its_own_bytes_once)
+      | test(=a_connection_lost_while_reading_ahead_is_lost_for_the_reader)
+      | test(=a_file_cut_under_its_reader_ends_early)
+      | test(=facts_let_go_of_what_was_read_ahead)
+      | test(=calls_here_and_there_make_one_request_each)
+      | test(=an_exact_reader_makes_no_request_of_its_own)
+    ))
+)
+'''
