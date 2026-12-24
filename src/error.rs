@@ -18,6 +18,10 @@ pub enum ShareError {
     /// The server offered a guest session in place of the named account.
     #[error("the server offered a guest session instead of signing in")]
     GuestRefused,
+    /// The server refused the session and not the user name or password: it
+    /// accepted them, or does not say.
+    #[error("the server refused the session")]
+    SessionRefused,
     /// Encryption is required and this connection cannot have it.
     #[error("encryption is required but the server does not offer it")]
     EncryptionUnavailable,
@@ -108,6 +112,7 @@ impl ShareError {
             }
             Self::SignInRefused
             | Self::GuestRefused
+            | Self::SessionRefused
             | Self::EncryptionUnavailable
             | Self::Tampered
             | Self::AccessDenied
@@ -209,6 +214,7 @@ mod tests {
             ShareError::Dial(DialRefused::NameNotFound),
             ShareError::SignInRefused,
             ShareError::GuestRefused,
+            ShareError::SessionRefused,
             ShareError::EncryptionUnavailable,
             ShareError::Tampered,
             ShareError::AccessDenied,
