@@ -21,7 +21,8 @@
 //! `frames` are messages sent; `turns` are those sent when no answer was
 //! awaited, so on a network each costs at least one round trip. With
 //! encryption, `turns` is too high when requests overlap: an answer that only
-//! says to wait cannot be told from a real one. `cpu_ms` is of
+//! says to wait cannot be told from a real one. Nor can it when it comes with
+//! the answers to a message's other requests, as after `small`'s writes. `cpu_ms` is of
 //! this process as `ps` has it, to 10 ms. `BENCH_WORKERS` sets the runtime's
 //! threads. `default` leaves it to the crate how the connection is protected.
 

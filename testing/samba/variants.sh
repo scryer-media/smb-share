@@ -4,6 +4,7 @@
 #   port        the port on 127.0.0.1
 #   dialect     what is negotiated: 2.1, 3.0, 3.0.2 or 3.1.1
 #   encryption  off, offered (when the client asks) or always (whether it asks or not)
+#   signing     fast when this Samba has AES-GMAC for a client that speaks 3.1.1, or slow
 #   guests      yes when there is a share for guests
 #   anonymous   what a client gets that signs in as nobody: let-in, no-share (a session, and no
 #               share for it), no-session, or encrypted (answers it has no key to read)
@@ -33,6 +34,10 @@ variant() {
   case "$alpine" in
     3.12) file_ids=own ;;
     *) file_ids=inode ;;
+  esac
+  case "$alpine" in
+    3.19) signing=fast ;;
+    *) signing=slow ;;
   esac
   name=$1
   container=weaver-smb-$1

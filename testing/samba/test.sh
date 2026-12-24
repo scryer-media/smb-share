@@ -26,6 +26,7 @@ for each in $wanted; do
     SMB_SHARE_PASS_FILE=$pass_file \
     SMB_SHARE_DIALECT=$dialect \
     SMB_SHARE_ENCRYPTION=$encryption \
+    SMB_SHARE_SIGNING=$signing \
     SMB_SHARE_GUESTS=$guests \
     SMB_SHARE_ANONYMOUS=$anonymous \
       cargo test --locked --test wire -- --ignored --nocapture $only) > "$log" 2>&1 ||

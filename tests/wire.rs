@@ -5,8 +5,8 @@
 //!
 //! ```text
 //! SMB_SHARE_ADDR=127.0.0.1:14460 SMB_SHARE_PASS_FILE=<file> \
-//! SMB_SHARE_DIALECT=3.1.1 SMB_SHARE_ENCRYPTION=offered SMB_SHARE_GUESTS=no \
-//! SMB_SHARE_ANONYMOUS=no-share \
+//! SMB_SHARE_DIALECT=3.1.1 SMB_SHARE_ENCRYPTION=offered SMB_SHARE_SIGNING=slow \
+//! SMB_SHARE_GUESTS=no SMB_SHARE_ANONYMOUS=no-share \
 //!   cargo test --locked --test wire -- --ignored --nocapture
 //! ```
 //!
@@ -78,6 +78,15 @@ fn encryption() -> Encryption {
     }
 }
 
+/// Whether the server signs with AES-GMAC, which costs no more than encrypting.
+fn signs_fast() -> bool {
+    match setting("SMB_SHARE_SIGNING").as_str() {
+        "fast" => true,
+        "slow" => false,
+        other => panic!("SMB_SHARE_SIGNING is {other}, not fast or slow"),
+    }
+}
+
 /// The one dialect the server and the crate should agree on.
 fn dialect() -> Dialect {
     match setting("SMB_SHARE_DIALECT").as_str() {
@@ -129,12 +138,11 @@ fn encrypted() -> bool {
     }
 }
 
-/// What a connection has that insists on nothing. No server of the rig has
-/// fast signing.
+/// What a connection has that insists on nothing.
 fn by_default() -> (Protection, ProtectionCause) {
     match encryption() {
         Encryption::Always => (Protection::Encrypted, ProtectionCause::ServerRequired),
-        Encryption::Offered if dialect() == Dialect::Smb3_1_1 => {
+        Encryption::Offered if dialect() == Dialect::Smb3_1_1 && !signs_fast() => {
             (Protection::Encrypted, ProtectionCause::SlowSigning)
         }
         Encryption::Offered | Encryption::Off => {
