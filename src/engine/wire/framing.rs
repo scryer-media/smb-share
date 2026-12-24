@@ -1,12 +1,17 @@
 //! Messages over the caller's stream: four bytes of header, then the message.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use smb2::Error;
 use smb2::error::Result;
+use smb2::msg::header::Header;
+use smb2::msg::session_setup::{SessionFlags, SessionSetupResponse};
+use smb2::pack::{ReadCursor, Unpack};
 use smb2::transport::{TransportReceive, TransportSend};
+use smb2::types::Command;
+use smb2::types::status::NtStatus;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 
@@ -40,6 +45,39 @@ impl FrameFault {
     }
 }
 
+/// What the server said about the session when it accepted the sign-in. The
+/// library acts on it and does not pass it on.
+#[derive(Clone, Default)]
+pub(super) struct SessionAnswer(Arc<OnceLock<SessionFlags>>);
+
+impl SessionAnswer {
+    /// Looks at each message until the one that accepts the sign-in.
+    fn see(&self, message: &[u8]) {
+        if self.0.get().is_none()
+            && let Some(flags) = accepted(message)
+        {
+            // Only the receiver sets it, one message at a time.
+            let _ = self.0.set(flags);
+        }
+    }
+
+    pub(super) fn flags(&self) -> Option<SessionFlags> {
+        self.0.get().copied()
+    }
+}
+
+/// The session's flags, when the message accepts a sign-in. Any other message
+/// is the library's to judge.
+fn accepted(message: &[u8]) -> Option<SessionFlags> {
+    let mut cursor = ReadCursor::new(message);
+    let header = Header::unpack(&mut cursor).ok()?;
+    if header.command != Command::SessionSetup || header.status != NtStatus::SUCCESS {
+        return None;
+    }
+    let answer = SessionSetupResponse::unpack(&mut cursor).ok()?;
+    Some(answer.session_flags)
+}
+
 pub(super) struct FrameSender {
     stream: Mutex<WriteHalf<Box<dyn Stream>>>,
     cap: u32,
@@ -49,11 +87,16 @@ pub(super) struct FrameReceiver {
     stream: Mutex<ReadHalf<Box<dyn Stream>>>,
     cap: u32,
     fault: FrameFault,
+    answer: SessionAnswer,
 }
 
-pub(super) fn split(stream: Box<dyn Stream>, cap: u32) -> (FrameSender, FrameReceiver, FrameFault) {
+pub(super) fn split(
+    stream: Box<dyn Stream>,
+    cap: u32,
+) -> (FrameSender, FrameReceiver, FrameFault, SessionAnswer) {
     let (read, write) = tokio::io::split(stream);
     let fault = FrameFault::default();
+    let answer = SessionAnswer::default();
     let sender = FrameSender {
         stream: Mutex::new(write),
         cap,
@@ -62,8 +105,9 @@ pub(super) fn split(stream: Box<dyn Stream>, cap: u32) -> (FrameSender, FrameRec
         stream: Mutex::new(read),
         cap,
         fault: fault.clone(),
+        answer: answer.clone(),
     };
-    (sender, receiver, fault)
+    (sender, receiver, fault, answer)
 }
 
 /// The header of a message, or `None` when it is over the cap.
@@ -130,6 +174,7 @@ impl TransportReceive for FrameReceiver {
             .read_exact(&mut message)
             .await
             .map_err(|_| Error::Disconnected)?;
+        self.answer.see(&message);
         Ok(message)
     }
 }
@@ -150,15 +195,15 @@ mod tests {
         tokio::io::DuplexStream,
     ) {
         let (near, far) = tokio::io::duplex(4 * LEAST_CAP as usize);
-        let (sender, receiver, fault) = split(Box::new(near), CAP);
+        let (sender, receiver, fault, _) = split(Box::new(near), CAP);
         (sender, receiver, fault, far)
     }
 
     #[tokio::test]
     async fn messages_of_every_size_arrive_whole() {
         let (near, far) = tokio::io::duplex(1000);
-        let (sender, _keep, _) = split(Box::new(near), CAP);
-        let (_keep, receiver, _) = split(Box::new(far), CAP);
+        let (sender, _keep, _, _) = split(Box::new(near), CAP);
+        let (_keep, receiver, _, _) = split(Box::new(far), CAP);
         for size in [0, 1, JOINED, JOINED + 1, CAP as usize] {
             let message: Vec<u8> = (0_u8..=250).cycle().take(size).collect();
             let (sent, received) = tokio::join!(sender.send(&message), receiver.receive());

@@ -15,9 +15,9 @@ use smb2::client::connection::Connection;
 use smb2::{Session, Tree};
 use tokio::sync::{OnceCell, Semaphore};
 
-use self::framing::FrameFault;
+use self::framing::{FrameFault, SessionAnswer};
 use crate::dial::ShareDial;
-use crate::engine::{Capabilities, Dialect, SparseFiles};
+use crate::engine::{Capabilities, Dialect, Protection, SignIn, SparseFiles};
 use crate::error::ShareError;
 use crate::share::ConnectOptions;
 use crate::target::{Credentials, ShareTarget};
@@ -50,6 +50,8 @@ struct SignedIn {
     conn: Connection,
     fault: FrameFault,
     cap: u32,
+    session: Session,
+    sign_in: SignIn,
 }
 
 async fn sign_in(
@@ -60,7 +62,7 @@ async fn sign_in(
 ) -> Result<SignedIn, ShareError> {
     let stream = dial.dial(target).await.map_err(ShareError::Dial)?;
     let cap = framing::frame_cap(options.max_frame_bytes);
-    let (sender, receiver, fault) = framing::split(stream, cap);
+    let (sender, receiver, fault, answer) = framing::split(stream, cap);
     let mut conn =
         Connection::from_transport(Box::new(sender), Box::new(receiver), target.host.clone());
     // A compressed reply could unpack to more than the frame cap allows.
@@ -74,20 +76,54 @@ async fn sign_in(
     if options.require_encryption && !dialect(params.dialect).can_encrypt() {
         return Err(ShareError::EncryptionUnavailable);
     }
-    if let Err(error) = Session::setup(
+    let session = Session::setup(
         &mut conn,
         credentials.user(),
         credentials.password(),
         credentials.domain(),
     )
-    .await
-    {
-        return Err(cause(&conn, &fault, error));
-    }
+    .await;
+    let session = match session {
+        Ok(session) => session,
+        Err(error) => return Err(cause(&conn, &fault, error)),
+    };
     if options.require_encryption && !conn.should_encrypt() {
         return Err(ShareError::EncryptionUnavailable);
     }
-    Ok(SignedIn { conn, fault, cap })
+    let sign_in = signed_in_as(&answer, &session)?;
+    Ok(SignedIn {
+        conn,
+        fault,
+        cap,
+        session,
+        sign_in,
+    })
+}
+
+/// Who the server's answer to the sign-in says the user is.
+///
+/// A server may leave out that a session is anonymous, and Samba does. The
+/// session then has no key, which only a guest and nobody at all go without.
+fn signed_in_as(answer: &SessionAnswer, session: &Session) -> Result<SignIn, ShareError> {
+    let flags = answer.flags().ok_or(ShareError::Malformed)?;
+    Ok(if flags.is_guest() {
+        SignIn::Guest
+    } else if flags.is_null() || !session.should_sign {
+        SignIn::Anonymous
+    } else {
+        SignIn::Named
+    })
+}
+
+/// What every request on the connection has from here on.
+fn protection(conn: &Connection, session: &Session) -> Protection {
+    if conn.should_encrypt() {
+        Protection::Encrypted
+    } else if session.should_sign {
+        Protection::Signed
+    } else {
+        Protection::Unprotected
+    }
 }
 
 pub(crate) async fn connect(
@@ -100,6 +136,8 @@ pub(crate) async fn connect(
         mut conn,
         fault,
         cap,
+        session,
+        sign_in,
     } = sign_in(dial, target, credentials, options).await?;
     let tree = match Tree::connect(&mut conn, &target.share).await {
         Ok(tree) => tree,
@@ -111,6 +149,8 @@ pub(crate) async fn connect(
     let capabilities = Capabilities {
         dialect: dialect(params.dialect),
         encrypted: conn.should_encrypt(),
+        protection: protection(&conn, &session),
+        sign_in,
         max_write: params.max_write_size.min(largest),
         max_read: params.max_read_size.min(largest),
         sparse_files,
@@ -208,7 +248,7 @@ mod tests {
     use smb2::msg::session_setup::SessionFlags;
     use smb2::types::Dialect as WireDialect;
 
-    use super::scripted::{Script, connecting};
+    use super::scripted::{Script, connecting, dialled, target};
     use super::*;
 
     const REQUIRED: ConnectOptions = ConnectOptions {
@@ -228,6 +268,41 @@ mod tests {
             let (refused, ()) = tokio::join!(connecting, server.greeted(dialect));
             assert_eq!(refused.err(), Some(ShareError::EncryptionUnavailable));
             assert!(server.hears_no_more().await, "{dialect:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_servers_answer_says_who_is_signed_in() {
+        const GUEST: u16 = SessionFlags::IS_GUEST;
+        const NULL: u16 = SessionFlags::IS_NULL;
+        const ENCRYPT: u16 = SessionFlags::ENCRYPT_DATA;
+        let (keyed, keyless) = (Protection::Signed, Protection::Unprotected);
+        for (user, flags, expected, protected) in [
+            ("user", 0, SignIn::Named, keyed),
+            ("Guest", GUEST, SignIn::Guest, keyless),
+            ("", GUEST, SignIn::Guest, keyless),
+            ("Guest", NULL, SignIn::Anonymous, keyless),
+            ("", NULL, SignIn::Anonymous, keyless),
+            ("", 0, SignIn::Anonymous, keyless),
+            ("", ENCRYPT, SignIn::Anonymous, keyless),
+        ] {
+            // On this version the answer to a sign-in is not signed, so the
+            // scripted server needs no key.
+            let dialect = WireDialect::Smb2_1;
+            let (near, mut server) = dialled(Script::default().grant);
+            let credentials = Credentials::new(user, "", "");
+            let options = ConnectOptions::default();
+            let (target, flags) = (target(), SessionFlags(flags));
+            let (signed_in, ()) =
+                tokio::join!(sign_in(&near, &target, &credentials, options), async {
+                    server.greeted(dialect).await;
+                    server.signed_in(flags).await;
+                });
+            let signed_in = signed_in.map(|found| {
+                let protection = protection(&found.conn, &found.session);
+                (found.sign_in, protection)
+            });
+            assert_eq!(signed_in, Ok((expected, protected)), "{user:?}, {flags:?}");
         }
     }
 
