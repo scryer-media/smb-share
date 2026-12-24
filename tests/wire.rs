@@ -28,7 +28,7 @@ use scenarios::{
 };
 use smb_share::{
     ConnectOptions, Credentials, DialRefused, Dialect, EntryKind, Share, ShareDial, ShareError,
-    SharePath, ShareTarget, Stream,
+    SharePath, ShareTarget, Stream, WorkOpen,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -544,6 +544,34 @@ async fn a_share_without_write_access_denies_it() {
     assert_eq!(
         share.upload(&path("file"), PLAIN).await.err(),
         Some(ShareError::AccessDenied)
+    );
+    assert_eq!(
+        share.write_small_replacing(&path("file"), b"x").await,
+        Err(ShareError::AccessDenied)
+    );
+    for mode in [
+        WorkOpen::CreateNew,
+        WorkOpen::CreateOrOpen,
+        WorkOpen::Replace,
+    ] {
+        assert_eq!(
+            share.open_work(&path("file"), mode).await.err(),
+            Some(ShareError::AccessDenied),
+            "{mode:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the Samba rig"]
+async fn a_new_file_in_a_missing_folder_is_not_found() {
+    let share = connect().await;
+    let dir = own_folder(&share, "a_missing_folder").await;
+    assert_eq!(
+        share
+            .write_small(&at(&at(&dir, "none"), "file"), b"x")
+            .await,
+        Err(ShareError::NotFound)
     );
 }
 

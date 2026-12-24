@@ -275,7 +275,10 @@ impl WireEngine {
         &mut self,
         path: &SharePath,
     ) -> Result<Option<smb2::FileIdentity>, ShareError> {
-        let open = self.request_itself(path, 0, SHARE_ALL, CreateDisposition::FileCreate);
+        // The access the writer asks for next. Without it a server can answer
+        // that a new name is not found on a share that may not be written.
+        let access = FileAccessMask::FILE_WRITE_DATA | FileAccessMask::FILE_WRITE_ATTRIBUTES;
+        let open = self.request_itself(path, access, SHARE_ALL, CreateDisposition::FileCreate);
         let ask = |info_type, file_info_class, output_buffer_length| QueryInfoRequest {
             info_type,
             file_info_class,
@@ -852,11 +855,18 @@ mod tests {
         WorkOpen::Replace,
     ];
 
+    /// The open asks to write, so a share that may not be written refuses it.
+    fn assert_writes(asked: &CreateRequest) {
+        let writes = FileAccessMask::FILE_WRITE_DATA | FileAccessMask::FILE_WRITE_ATTRIBUTES;
+        assert_eq!(asked.desired_access.bits() & writes, writes);
+    }
+
     /// Expects a new file to be made and closed in one message.
     async fn made(server: &mut Server, number: u64) {
         let asked = server.opened(FILE).await;
         assert_eq!(asked.create_disposition, CreateDisposition::FileCreate);
         assert_eq!(asked.create_options, 0x0020_0040);
+        assert_writes(&asked);
         server.numbered(number).await;
         assert_eq!(server.closed().await, FileId::SENTINEL);
     }
@@ -966,6 +976,32 @@ mod tests {
             });
             assert_eq!(opened.err(), Some(expected));
         }
+    }
+
+    #[tokio::test]
+    async fn a_new_file_that_may_not_be_written_is_denied() {
+        let (engine, mut server) = connected(Script::default()).await;
+        let name = path("a");
+        let (opened, asked) = tokio::join!(engine.create_exclusive(&name), async {
+            let asked = refused(&mut server, NtStatus::ACCESS_DENIED).await;
+            // What came along with it in one message.
+            for _ in 0..3 {
+                let with = server.next().await;
+                server.refuse(&with, NtStatus::ACCESS_DENIED).await;
+            }
+            // Nothing has the name, so it is not a link's: a question with six
+            // more in its message.
+            let status = NtStatus::OBJECT_NAME_NOT_FOUND;
+            assert_eq!(refused(&mut server, status).await.name, "a");
+            for _ in 0..6 {
+                let with = server.next().await;
+                server.refuse(&with, status).await;
+            }
+            asked
+        });
+        assert_eq!(opened.err(), Some(ShareError::AccessDenied));
+        assert_eq!(asked.create_disposition, CreateDisposition::FileCreate);
+        assert_writes(&asked);
     }
 
     #[tokio::test]
