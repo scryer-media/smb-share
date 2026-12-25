@@ -758,14 +758,18 @@ impl Engine for WireEngine {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use super::super::scripted::{
-        CREATED, FILE, Script, Server, VOLUME, connected, connected_through, connecting,
+        Asked, CREATED, FILE, Script, Server, VOLUME, connected, connected_through, connecting,
     };
     use super::*;
     use crate::engine::EntryKind;
     use crate::path::NamePolicy;
     use crate::remove::remove_dir_all;
     use crate::share::ConnectOptions;
+    use crate::upload::{Upload, UploadOptions, Verify};
     use crate::work::WorkHandle;
 
     const READ_ONLY: u32 = 0x01;
@@ -1029,8 +1033,6 @@ mod tests {
         assert_eq!(written, Ok(5));
     }
 
-    /// The library says in words how much was written, so all this knows is
-    /// that the answer is not one to go on from.
     #[tokio::test]
     async fn an_upload_the_server_cut_short_is_not_finished() {
         let (engine, mut server) = connected(Script::default()).await;
@@ -1043,7 +1045,135 @@ mod tests {
             server.wrote(&request, 3).await;
             assert_eq!(server.closed().await, OPEN);
         });
-        assert_eq!(written, Err(ShareError::Malformed));
+        assert_eq!(written, Err(ShareError::ShortWrite { sent: 5, wrote: 3 }));
+    }
+
+    const PLAIN: UploadOptions = UploadOptions {
+        verify: Verify::SizeOnly,
+        modified: None,
+        replace: false,
+    };
+
+    async fn uploading(engine: &WireEngine, server: &mut Server) -> Upload {
+        let (engine, dest) = (Arc::new(engine.clone()), path("a"));
+        let (upload, ()) = tokio::join!(Upload::start(engine, &dest, PLAIN), made(server, 7));
+        upload.unwrap()
+    }
+
+    async fn in_time<T>(work: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(60), work)
+            .await
+            .expect("in time")
+    }
+
+    /// The upload answers `error` to everything, asks the server for neither a
+    /// flush nor a new name, and lets go of its file.
+    async fn stays_failed(
+        mut upload: Upload,
+        server: &mut Server,
+        error: ShareError,
+        mut closed: bool,
+    ) {
+        assert_eq!(upload.checkpoint().await, Err(error.clone()));
+        assert_eq!(upload.write(b"more").await, Err(error.clone()));
+        let mut finish = std::pin::pin!(upload.finish());
+        let finished = loop {
+            tokio::select! {
+                finished = &mut finish => break finished,
+                request = server.next() => match &request.asked {
+                    Asked::Write(asked) => {
+                        server.wrote(&request, asked.data.len() as u32).await;
+                    }
+                    Asked::Close(OPEN) => {
+                        closed = true;
+                        server.refuse(&request, NtStatus::FILE_CLOSED).await;
+                    }
+                    Asked::Flush(_) => panic!("a flush"),
+                    Asked::SetInfo(asked) if asked.file_info_class != REMOVAL => {
+                        panic!("a new name")
+                    }
+                    // Taking the temporary file away.
+                    _ => server.refuse(&request, NtStatus::ACCESS_DENIED).await,
+                },
+            }
+        };
+        assert_eq!(finished, Err(error));
+        assert!(closed);
+    }
+
+    /// The information class that has a file removed.
+    const REMOVAL: u8 = 13;
+
+    #[tokio::test]
+    async fn an_upload_ends_with_a_write_dropped_over_a_refused_one() {
+        let (engine, mut server) = connected(Script::default()).await;
+        in_time(async {
+            let mut upload = uploading(&engine, &mut server).await;
+            // More than the library has under way at once, so the call has to
+            // meet the refusal. It answers that by closing the file, and is
+            // dropped while it waits for the server to say it did.
+            let bytes = vec![1; 16 * 1024 * 1024];
+            let close = tokio::select! {
+                written = upload.write(&bytes) => panic!("{written:?}"),
+                close = async {
+                    let (first, ..) = server.write().await;
+                    server.refuse(&first, NtStatus::DISK_FULL).await;
+                    loop {
+                        let request = server.next().await;
+                        match &request.asked {
+                            Asked::Write(asked) => {
+                                server.wrote(&request, asked.data.len() as u32).await;
+                            }
+                            Asked::Close(OPEN) => break request,
+                            _ => panic!("neither a write nor a close"),
+                        }
+                    }
+                } => close,
+            };
+            server.refuse(&close, NtStatus::FILE_CLOSED).await;
+            stays_failed(upload, &mut server, ShareError::UploadInterrupted, true).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_upload_ends_with_a_dropped_checkpoint() {
+        let (engine, mut server) = connected(Script::default()).await;
+        in_time(async {
+            let mut upload = uploading(&engine, &mut server).await;
+            assert_eq!(upload.write(b"bytes").await, Ok(()));
+            let flush = tokio::select! {
+                checkpoint = upload.checkpoint() => panic!("{checkpoint:?}"),
+                flush = async {
+                    let (request, _, data) = server.write().await;
+                    server.wrote(&request, data.len() as u32).await;
+                    server.next().await
+                } => flush,
+            };
+            assert!(matches!(flush.asked, Asked::Flush(OPEN)));
+            server.flushed(&flush).await;
+            stays_failed(upload, &mut server, ShareError::UploadInterrupted, false).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_upload_keeps_the_error_of_its_checkpoint() {
+        let (engine, mut server) = connected(Script::default()).await;
+        in_time(async {
+            let mut upload = uploading(&engine, &mut server).await;
+            assert_eq!(upload.write(b"bytes").await, Ok(()));
+            // The library closes the file before it answers.
+            let (checkpoint, ()) = tokio::join!(upload.checkpoint(), async {
+                let (request, ..) = server.write().await;
+                server.wrote(&request, 4).await;
+                server.closed().await;
+            });
+            let short = ShareError::ShortWrite { sent: 5, wrote: 4 };
+            assert_eq!(checkpoint, Err(short.clone()));
+            stays_failed(upload, &mut server, short, true).await;
+        })
+        .await;
     }
 
     #[tokio::test]

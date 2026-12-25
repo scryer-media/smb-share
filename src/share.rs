@@ -68,7 +68,8 @@ pub enum SlowSigning {
 ///
 /// "cancel: safe" on a method means that dropping its future leaves the share
 /// correct for later calls. A request the server already has may still take
-/// effect.
+/// effect. An [`Upload`] is the exception to the first half: one of its calls
+/// that is dropped ends it.
 pub struct Share {
     engine: Arc<dyn Engine>,
 }
@@ -374,7 +375,8 @@ impl Share {
     /// anything has the name, and `IsALink` when that is a link. After any
     /// other failure the file is removed if the connection still allows it.
     ///
-    /// cancel: safe. Part of the file may stay.
+    /// cancel: safe. Part of the file may stay under its name, so a file whose
+    /// call was dropped has to be checked or removed.
     pub async fn write_small(&self, path: &SharePath, bytes: &[u8]) -> Result<(), ShareError> {
         self.engine.write_small(path, bytes).await
     }
@@ -383,7 +385,8 @@ impl Share {
     /// [`rename_replace`](Self::rename_replace). A reader sees the old file or
     /// the new one, never a mixture.
     ///
-    /// cancel: safe. The temporary file may stay.
+    /// cancel: safe. `path` has the old file or the whole new one. The
+    /// temporary file may stay.
     pub async fn write_small_replacing(
         &self,
         path: &SharePath,
@@ -422,14 +425,19 @@ impl Share {
     }
 
     /// Carries on an upload from a checkpoint, once the temporary file is
-    /// proven to be the one the checkpoint names. The next byte to write is
-    /// the one at `checkpoint.offset`. `IsALink` when a link has the temporary
-    /// file's name.
+    /// proven to be the one the checkpoint names and to hold the bytes that
+    /// were written. The next byte to write is the one at `checkpoint.offset`.
+    /// `IsALink` when a link has the temporary file's name.
     ///
-    /// With [`Verify::ReadBack`] this first reads the file up to that offset.
+    /// This first reads the file up to that offset, whatever
+    /// [`UploadOptions::verify`] says, and compares its SHA-256 with the
+    /// checkpoint's. Nothing is changed on the share before they agree:
+    /// `ResumeRefused` with `ContentDiffers` when they do not, and with
+    /// `Unverifiable` when the checkpoint was saved before there was a digest.
+    /// The partial file stays where it is after either.
     /// `InUse` means the server still holds the lost connection's open file.
     ///
-    /// cancel: safe.
+    /// cancel: safe. The checkpoint can be resumed from again.
     pub async fn resume_upload(
         &self,
         dest: &SharePath,

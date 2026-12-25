@@ -280,7 +280,9 @@ pub(crate) trait EngineRead: Send {
 
 #[async_trait]
 pub(crate) trait EngineWrite: Send {
-    /// Takes the whole chunk, in order after the one before.
+    /// Takes the whole chunk, in order after the one before. Once a call of
+    /// this trait failed or was dropped, only `confirmed` and `abort` are
+    /// called.
     async fn write(&mut self, chunk: &[u8]) -> Result<(), ShareError>;
     /// Waits for every write's answer, then flushes the file on the server.
     /// Returns the offset now durable, and the file's identity.
@@ -330,5 +332,8 @@ pub(crate) trait EngineWork: Send + Sync {
     /// that long. `len` is at most `i64::MAX`.
     async fn reserve(&self, len: u64) -> Result<(), ShareError>;
     async fn flush(&self) -> Result<(), ShareError>;
+    /// Waits until every request of the calls started before this one is
+    /// answered, those of dropped calls too.
+    async fn settle(&self);
     async fn close(self: Box<Self>) -> Result<(), ShareError>;
 }

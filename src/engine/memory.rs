@@ -73,7 +73,9 @@ impl MemoryShare {
                 reserves: true,
                 fail_next_write: None,
                 short_next_write: None,
+                stall_next_write: None,
                 fail_next_flush: None,
+                stall_next_flush: false,
                 fail_next_reserve: None,
                 drop_plan: None,
                 flip_at: None,
@@ -101,16 +103,28 @@ impl MemoryShare {
         lock(&self.state).fail_next_write = Some(error);
     }
 
-    /// The next write through a [`WorkHandle`](crate::WorkHandle) stores at most its first `wrote`
-    /// bytes and answers `ShortWrite`.
+    /// The next write of file data stores at most its first `wrote` bytes and answers `ShortWrite`.
     pub fn short_next_write(&self, wrote: u32) {
         lock(&self.state).short_next_write = Some(wrote);
     }
 
-    /// The next flush through a [`WorkHandle`](crate::WorkHandle) makes nothing durable and
-    /// answers `error`.
+    /// The next write of file data stores at most its first `stored` bytes and is never answered,
+    /// so its call ends only by being dropped. The file's own writer goes on as if all of the
+    /// bytes had been stored: only what is above it can know better.
+    pub fn stall_next_write(&self, stored: u32) {
+        lock(&self.state).stall_next_write = Some(stored);
+    }
+
+    /// The next flush, of a [`WorkHandle`](crate::WorkHandle) or an [`Upload`](crate::Upload),
+    /// makes nothing durable and answers `error`.
     pub fn fail_next_flush(&self, error: ShareError) {
         lock(&self.state).fail_next_flush = Some(error);
+    }
+
+    /// The next flush, of a [`WorkHandle`](crate::WorkHandle) or an [`Upload`](crate::Upload),
+    /// makes nothing durable and is never answered, so its call ends only by being dropped.
+    pub fn stall_next_flush(&self) {
+        lock(&self.state).stall_next_flush = true;
     }
 
     /// The next [`reserve`](crate::WorkHandle::reserve) changes nothing and answers `error`.
@@ -316,6 +330,10 @@ fn len_of(bytes: &[u8]) -> u64 {
     u64::try_from(bytes.len()).unwrap_or(u64::MAX)
 }
 
+fn beginning(bytes: &[u8], len: u32) -> &[u8] {
+    bytes.get(..index(u64::from(len))).unwrap_or(bytes)
+}
+
 fn index(offset: u64) -> usize {
     usize::try_from(offset).unwrap_or(usize::MAX)
 }
@@ -435,7 +453,9 @@ struct State {
     reserves: bool,
     fail_next_write: Option<ShareError>,
     short_next_write: Option<u32>,
+    stall_next_write: Option<u32>,
     fail_next_flush: Option<ShareError>,
+    stall_next_flush: bool,
     fail_next_reserve: Option<ShareError>,
     drop_plan: Option<DropPlan>,
     flip_at: Option<u64>,
@@ -781,6 +801,15 @@ impl State {
         if chunk.is_empty() {
             return Ok(());
         }
+        if let Some(wrote) = self.short_next_write.take() {
+            let kept = beginning(chunk, wrote);
+            self.write(connection, id, offset, kept)?;
+            let count = |bytes: &[u8]| u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            return Err(ShareError::ShortWrite {
+                sent: count(chunk),
+                wrote: count(kept),
+            });
+        }
         if let Some(error) = self.fail_next_write.take() {
             return Err(error);
         }
@@ -993,6 +1022,24 @@ impl Link {
         } else {
             Err(ShareError::ConnectionLost)
         }
+    }
+
+    /// Whether the knobs have this write of file data stall, once as much of it is stored as they
+    /// say.
+    fn stalls_write(&self, node: u64, offset: u64, bytes: &[u8]) -> Result<bool, ShareError> {
+        let mut state = self.state()?;
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        let Some(stored) = state.stall_next_write.take() else {
+            return Ok(false);
+        };
+        state.write(self.connection, node, offset, beginning(bytes, stored))?;
+        Ok(true)
+    }
+
+    fn stalls_flush(&self) -> Result<bool, ShareError> {
+        Ok(std::mem::take(&mut self.state()?.stall_next_flush))
     }
 
     fn hold(&self, state: &mut State, node: u64) -> Result<Handle, ShareError> {
@@ -1448,9 +1495,16 @@ impl MemoryWrite {
         }
     }
 
-    fn flush(&self) -> Result<(), ShareError> {
+    async fn flush(&mut self) -> Result<(), ShareError> {
         self.check()?;
+        if self.file.link.stalls_flush()? {
+            std::future::pending::<()>().await;
+        }
         let mut state = self.file.link.state()?;
+        if let Some(error) = state.fail_next_flush.take() {
+            self.failed = Some(error.clone());
+            return Err(error);
+        }
         let file = state.file_mut(self.file.node)?;
         file.durable = file.durable.max(self.position);
         Ok(())
@@ -1473,6 +1527,11 @@ impl Drop for MemoryWrite {
 impl EngineWrite for MemoryWrite {
     async fn write(&mut self, chunk: &[u8]) -> Result<(), ShareError> {
         self.check()?;
+        let link = &self.file.link;
+        if link.stalls_write(self.file.node, self.position, chunk)? {
+            self.position += len_of(chunk);
+            std::future::pending::<()>().await;
+        }
         let written = self.file.link.state().and_then(|mut state| {
             state.write(
                 self.file.link.connection,
@@ -1489,7 +1548,7 @@ impl EngineWrite for MemoryWrite {
     }
 
     async fn flush_durable(&mut self) -> Result<(u64, Option<FileIdentity>), ShareError> {
-        self.flush()?;
+        self.flush().await?;
         Ok((self.position, Some(identity(self.file.node))))
     }
 
@@ -1497,8 +1556,8 @@ impl EngineWrite for MemoryWrite {
         self.position
     }
 
-    async fn finish(self: Box<Self>) -> Result<u64, ShareError> {
-        self.flush()?;
+    async fn finish(mut self: Box<Self>) -> Result<u64, ShareError> {
+        self.flush().await?;
         let mut state = self.file.link.state()?;
         if self.resumed {
             let file = state.file_mut(self.file.node)?;
@@ -1638,18 +1697,11 @@ impl Drop for MemoryWork {
 #[async_trait]
 impl EngineWork for MemoryWork {
     async fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), ShareError> {
-        let mut state = self.file.link.state()?;
-        let (connection, node) = (self.file.link.connection, self.file.node);
-        let Some(wrote) = state.short_next_write.take() else {
-            return state.write(connection, node, offset, bytes);
-        };
-        let kept = bytes.get(..index(u64::from(wrote))).unwrap_or(bytes);
-        state.write(connection, node, offset, kept)?;
-        let count = |bytes: &[u8]| u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        Err(ShareError::ShortWrite {
-            sent: count(bytes),
-            wrote: count(kept),
-        })
+        let Handle { link, node } = &self.file;
+        if link.stalls_write(*node, offset, bytes)? {
+            std::future::pending::<()>().await;
+        }
+        link.state()?.write(link.connection, *node, offset, bytes)
     }
 
     async fn read_at(&self, offset: u64, into: &mut [u8]) -> Result<usize, ShareError> {
@@ -1704,6 +1756,9 @@ impl EngineWork for MemoryWork {
     }
 
     async fn flush(&self) -> Result<(), ShareError> {
+        if self.file.link.stalls_flush()? {
+            std::future::pending::<()>().await;
+        }
         let mut state = self.file.link.state()?;
         if let Some(error) = state.fail_next_flush.take() {
             return Err(error);
@@ -1715,6 +1770,9 @@ impl EngineWork for MemoryWork {
         }
         Ok(())
     }
+
+    /// Every call is over at once, or never.
+    async fn settle(&self) {}
 
     async fn close(self: Box<Self>) -> Result<(), ShareError> {
         self.file.link.state().map(|_| ())

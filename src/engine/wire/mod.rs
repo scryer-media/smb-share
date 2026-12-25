@@ -675,7 +675,9 @@ mod tests {
         let script = slow_signing();
         for (how, expected) in [
             (Refusing::HangsUp, ShareError::ConnectionLost),
-            (Refusing::SaysNo, ShareError::AccessDenied),
+            // Whoever is on the way can say this in the clear.
+            (Refusing::SaysNo, ShareError::Tampered),
+            (Refusing::DoesNotEncrypt, ShareError::Tampered),
         ] {
             let (connecting, mut server) = connecting(script, REQUIRED);
             let (refused, ()) =

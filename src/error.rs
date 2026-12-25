@@ -29,7 +29,8 @@ pub enum ShareError {
     /// read it with. Signing in with an account gives it one.
     #[error("the server requires encryption, which a session without an account cannot have")]
     EncryptionRequired,
-    /// A reply failed its signature or could not be decrypted.
+    /// A reply failed its signature or could not be decrypted, or came in the
+    /// clear when it had to be encrypted.
     #[error("a reply from the server failed its integrity check")]
     Tampered,
     #[error("access denied")]
@@ -73,10 +74,24 @@ pub enum ShareError {
     DifferentShare,
     #[error("the file is {size} bytes, over the limit of {cap}")]
     TooLarge { size: u64, cap: u64 },
+    /// Something other than a file's name does not fit its place in a request.
+    /// Nothing was sent.
+    #[error("a request needs {len} bytes where at most {max} fit")]
+    FieldTooLong { len: u64, max: u64 },
     /// The server took fewer bytes than one write request carried. Which of
     /// the caller's bytes are in the file is not known.
     #[error("the server wrote {wrote} of the {sent} bytes it was sent")]
     ShortWrite { sent: u32, wrote: u32 },
+    /// An earlier call of this upload was dropped before it was answered, or
+    /// failed. What the server holds is not known, so the upload can only be
+    /// aborted or dropped. An earlier checkpoint can still be resumed from.
+    #[error("an earlier call of this upload was dropped or failed")]
+    UploadInterrupted,
+    /// A write to this range of a work file was dropped before it was
+    /// answered, or failed, and the range was not written again since. It may
+    /// hold the old bytes, the new ones or some of each.
+    #[error("what the file holds in the {len} bytes from {offset} is not known")]
+    RangeUnknown { offset: u64, len: u64 },
     /// The server has no way to say that a file's bytes are on its disk.
     #[error("the server does not support flushing a file")]
     FlushUnsupported,
@@ -144,7 +159,10 @@ impl ShareError {
             | Self::CopyIncomplete { .. }
             | Self::DifferentShare
             | Self::TooLarge { .. }
+            | Self::FieldTooLong { .. }
             | Self::ShortWrite { .. }
+            | Self::UploadInterrupted
+            | Self::RangeUnknown { .. }
             | Self::FlushUnsupported
             | Self::SparseUnsupported
             | Self::ReserveUnsupported
@@ -186,7 +204,10 @@ impl ShareError {
             | Self::CopyIncomplete { .. }
             | Self::DifferentShare
             | Self::TooLarge { .. }
+            | Self::FieldTooLong { .. }
             | Self::ShortWrite { .. }
+            | Self::UploadInterrupted
+            | Self::RangeUnknown { .. }
             | Self::FlushUnsupported
             | Self::SparseUnsupported
             | Self::ReserveUnsupported
@@ -220,6 +241,13 @@ pub enum ResumeRefusal {
     IdentityUnavailable,
     #[error("the partial file is only {length} bytes")]
     Truncated { length: u64 },
+    /// The checkpoint was saved by a version that did not keep a digest of the
+    /// bytes before it, so nothing can show that they are the right ones.
+    #[error("the checkpoint has nothing to check the partial file against")]
+    Unverifiable,
+    /// The bytes before the checkpoint are not the ones that were written.
+    #[error("the partial file holds different bytes")]
+    ContentDiffers,
 }
 
 /// The request a server status answered.
@@ -292,12 +320,17 @@ mod tests {
             ShareError::CopyIncomplete { copied: 1, len: 2 },
             ShareError::DifferentShare,
             ShareError::TooLarge { size: 2, cap: 1 },
+            ShareError::FieldTooLong { len: 2, max: 1 },
             ShareError::ShortWrite { sent: 2, wrote: 1 },
+            ShareError::UploadInterrupted,
+            ShareError::RangeUnknown { offset: 0, len: 1 },
             ShareError::FlushUnsupported,
             ShareError::SparseUnsupported,
             ShareError::ReserveUnsupported,
             ShareError::VerifyFailed(VerifyFailure::ContentDiffers),
             ShareError::ResumeRefused(ResumeRefusal::Missing),
+            ShareError::ResumeRefused(ResumeRefusal::Unverifiable),
+            ShareError::ResumeRefused(ResumeRefusal::ContentDiffers),
             ShareError::CheckpointUnreadable,
             ShareError::ShareNotFound,
             ShareError::Protocol {

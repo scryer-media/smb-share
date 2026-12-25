@@ -17,7 +17,7 @@ use smb2::msg::create::{CreateDisposition, CreateRequest, CreateResponse, ShareA
 use smb2::msg::flush::FlushRequest;
 use smb2::msg::ioctl::{IoctlRequest, SMB2_0_IOCTL_IS_FSCTL};
 use smb2::msg::query_info::{InfoType, QueryInfoRequest, QueryInfoResponse};
-use smb2::msg::read::ReadRequest;
+use smb2::msg::read::{ReadRequest, ReadResponse};
 use smb2::msg::set_info::SetInfoRequest;
 use smb2::msg::write::{WriteRequest, WriteResponse};
 use smb2::pack::{FileTime, Pack, ReadCursor, Unpack};
@@ -265,28 +265,6 @@ fn cost(charge: u16, ceiling: Option<u16>) -> u32 {
     (u32::from(charge) * window).div_ceil(funded).min(window)
 }
 
-/// The bytes a reply to a read brought, as a view of the reply. The library
-/// has this for itself only, and what it offers instead copies them.
-///
-/// The layout is a structure size, the data's offset, the data's length, eight
-/// bytes that say nothing here, and the data.
-fn data(body: &Bytes) -> Result<Bytes, ShareError> {
-    const STRUCTURE_SIZE: [u8; 2] = 17_u16.to_le_bytes();
-    const BEGINS: usize = 16;
-    if body.get(..2) != Some(&STRUCTURE_SIZE) {
-        return Err(ShareError::Malformed);
-    }
-    let len = body
-        .get(4..8)
-        .and_then(|bytes| bytes.try_into().ok())
-        .map(u32::from_le_bytes)
-        .and_then(|len| usize::try_from(len).ok())
-        .ok_or(ShareError::Malformed)?;
-    let end = BEGINS.checked_add(len).filter(|end| *end <= body.len());
-    let end = end.ok_or(ShareError::Malformed)?;
-    Ok(body.slice(BEGINS..end))
-}
-
 /// The value of a task that was not cancelled. Only a runtime that is shutting
 /// down ends one early.
 pub(super) async fn finished<T>(task: JoinHandle<Result<T, ShareError>>) -> Result<T, ShareError> {
@@ -347,7 +325,9 @@ impl OpenFile {
             if reply.header.status != NtStatus::SUCCESS {
                 return Err(convert::status(Command::Read, reply.header.status));
             }
-            let mut data = data(&reply.body)?;
+            // A view of the reply, checked against its length.
+            let mut data =
+                ReadResponse::payload(&reply.body).map_err(|error| self.engine.cause(error))?;
             if data.is_empty() {
                 break;
             }
@@ -737,6 +717,10 @@ impl EngineWork for WireWork {
             .await
     }
 
+    async fn settle(&self) {
+        drop(self.gate.write().await);
+    }
+
     async fn close(self: Box<Self>) -> Result<(), ShareError> {
         let Self { file, gate } = *self;
         finished(tokio::spawn(async move {
@@ -749,7 +733,6 @@ impl EngineWork for WireWork {
 
 #[cfg(test)]
 mod tests {
-    use smb2::msg::read::ReadResponse;
     use smb2::pack::WriteCursor;
 
     use super::super::scripted::{Asked, FILE, MAX_TRANSFER, Script, Server, VOLUME, connected};
@@ -791,8 +774,8 @@ mod tests {
         tokio::spawn(async move { file.write_at(offset, &bytes).await })
     }
 
-    /// The library's own reader of these replies copies the bytes. This one
-    /// has to take and refuse the same replies.
+    /// The library has a reader of these replies that copies the bytes, and one
+    /// that does not. Both have to take and refuse the same replies.
     #[test]
     fn a_reply_is_read_in_place_as_the_library_reads_it() {
         let mut packed = WriteCursor::new();
@@ -821,7 +804,7 @@ mod tests {
                 .map(|reply| reply.data)
                 .map_err(convert::error);
             let body = Bytes::from(body);
-            let read = data(&body);
+            let read = ReadResponse::payload(&body).map_err(convert::error);
             if let Ok(read) = &read
                 && !read.is_empty()
             {
@@ -1016,7 +999,11 @@ mod tests {
     async fn a_flush_follows_the_writes_before_it_and_says_what_the_server_said() {
         let (_engine, file, mut server) = work(Script::default()).await;
         for (status, expected) in [
-            (NtStatus::SUCCESS, Ok(())),
+            // The server's word is not enough for a write nobody saw answered.
+            (
+                NtStatus::SUCCESS,
+                Err(ShareError::RangeUnknown { offset: 0, len: 10 }),
+            ),
             (NtStatus::NOT_SUPPORTED, Err(ShareError::FlushUnsupported)),
             (
                 NtStatus::INVALID_DEVICE_REQUEST,
@@ -1051,6 +1038,52 @@ mod tests {
             }
             assert_eq!(flushing.await.unwrap(), expected);
         }
+
+        let writing = write(&file, 0, vec![1; 10]);
+        let (request, _, _) = server.write().await;
+        server.wrote(&request, 10).await;
+        assert_eq!(writing.await.unwrap(), Ok(()));
+        let (flushed, ()) = tokio::join!(file.flush(), async {
+            let request = server.next().await;
+            assert!(matches!(request.asked, Asked::Flush(FILE)));
+            server.flushed(&request).await;
+        });
+        assert_eq!(flushed, Ok(()));
+    }
+
+    /// The server may take overlapping writes in any order, so the first must
+    /// be over before the second goes out.
+    #[tokio::test]
+    async fn a_range_is_written_again_only_after_the_dropped_write_is_answered() {
+        let (_engine, file, mut server) = work(Script::default()).await;
+        let dropped = write(&file, 0, vec![1; 10]);
+        let (stale, _, _) = server.write().await;
+        dropped.abort();
+        assert!(dropped.await.unwrap_err().is_cancelled());
+
+        // A write that does not touch the range has nothing to wait for.
+        let apart = write(&file, 100, vec![3; 10]);
+        let (request, offset, _) = server.write().await;
+        assert_eq!(offset, 100);
+        server.wrote(&request, 10).await;
+        assert_eq!(apart.await.unwrap(), Ok(()));
+        let again = write(&file, 5, vec![2; 10]);
+        tokio::select! {
+            _ = server.next() => panic!("a request before the answer"),
+            () = async {
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+
+        // Refused, which nobody hears of.
+        server.refuse(&stale, NtStatus::DISK_FULL).await;
+        let (request, offset, data) = server.write().await;
+        assert_eq!((offset, data), (5, vec![2; 10]));
+        server.wrote(&request, 10).await;
+        assert_eq!(again.await.unwrap(), Ok(()));
+        assert_eq!(file.unknown_ranges(), [0..5]);
     }
 
     #[tokio::test]

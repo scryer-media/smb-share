@@ -308,6 +308,7 @@ pub async fn a_resume_is_refused_when_the_file_is_not_the_one(share: &Share, dir
 
     let further = Checkpoint {
         offset: 1001,
+        digest: checkpoint.digest,
         identity: checkpoint.identity,
         temp: checkpoint.temp.clone(),
     };
@@ -334,6 +335,66 @@ pub async fn a_resume_is_refused_when_the_file_is_not_the_one(share: &Share, dir
         Some(ShareError::ResumeRefused(ResumeRefusal::Replaced))
     );
     assert_eq!(read_all(share, &temp).await, bytes);
+}
+
+/// A partial file of the right name, identity and length is not enough.
+pub async fn an_upload_is_resumed_only_over_the_bytes_it_wrote(share: &Share, dir: &SharePath) {
+    let dest = at(dir, "file");
+    let bytes = pattern(300_000, 5);
+    let (upload, checkpoint) =
+        upload_to_checkpoint(share, &dest, PLAIN, &bytes[..200_000], 200_000).await;
+    drop(upload);
+    let temp = at(dir, checkpoint.temp.as_str());
+    released(share, &temp).await;
+    let written = &bytes[..200_000];
+    let differs = ShareError::ResumeRefused(ResumeRefusal::ContentDiffers);
+
+    let mut hole = written.to_vec();
+    hole[70_000..90_000].fill(0);
+    let (mut first, mut last) = (written.to_vec(), written.to_vec());
+    first[0] ^= 1;
+    last[199_999] ^= 0x80;
+    let short = ShareError::ResumeRefused(ResumeRefusal::Truncated { length: 199_999 });
+    for (held, refusal) in [
+        (hole.as_slice(), &differs),
+        (first.as_slice(), &differs),
+        (last.as_slice(), &differs),
+        (&written[..199_999], &short),
+    ] {
+        overwrite(share, &temp, held).await;
+        for options in [PLAIN, READ_BACK] {
+            assert_eq!(
+                share.resume_upload(&dest, &checkpoint, options).await.err(),
+                Some(refusal.clone())
+            );
+        }
+        assert!(read_all(share, &temp).await == held, "the partial changed");
+        assert_eq!(names(share, dir).await, [checkpoint.temp.as_str()]);
+    }
+
+    // Saved before there was a digest: all else is right, and nothing says so.
+    overwrite(share, &temp, written).await;
+    let old = Checkpoint {
+        digest: None,
+        ..checkpoint.clone()
+    };
+    let old = Checkpoint::from_bytes(&old.to_bytes()).expect("still readable");
+    assert_eq!(
+        share.resume_upload(&dest, &old, PLAIN).await.err(),
+        Some(ShareError::ResumeRefused(ResumeRefusal::Unverifiable))
+    );
+    assert!(read_all(share, &temp).await == written);
+
+    resume_and_finish(share, &dest, &checkpoint, READ_BACK, &bytes).await;
+    assert_eq!(names(share, dir).await, ["file"]);
+}
+
+/// Gives the file that is there other bytes, and leaves it the same file.
+async fn overwrite(share: &Share, file: &SharePath, bytes: &[u8]) {
+    let open = work(share, file, WorkOpen::Existing).await;
+    open.set_len(bytes.len() as u64).await.expect("length");
+    open.write_at(0, bytes).await.expect("write");
+    open.close().await.expect("close");
 }
 
 pub async fn abort_removes_the_temporary_file(share: &Share, dir: &SharePath) {
@@ -1451,6 +1512,7 @@ pub async fn every_call_says_the_connection_is_lost(share: &Share, dir: &SharePa
     let lost = ShareError::ConnectionLost;
     let checkpoint = Checkpoint {
         offset: 0,
+        digest: Some([0; 32]),
         identity: smb_share::FileIdentity { volume: 1, file: 1 },
         temp: name("temp"),
     };

@@ -2,9 +2,10 @@
 
 use smb2::types::Command as WireCommand;
 use smb2::types::status::NtStatus;
-use smb2::{Error, ResumeRefusal as WireRefusal};
+use smb2::{Error, RequestField, ResumeRefusal as WireRefusal};
 
 use crate::error::{Command, ResumeRefusal, ShareError};
+use crate::path::NameRefused;
 
 /// STATUS_QUOTA_EXCEEDED
 const QUOTA_EXCEEDED: NtStatus = NtStatus(0xC000_0044);
@@ -24,6 +25,8 @@ pub(super) fn error(error: Error) -> ShareError {
         Error::EncryptionUnavailable { .. } | Error::EncryptionRequired => {
             ShareError::EncryptionUnavailable
         }
+        // Whether a signature is missing or wrong, or a reply came in the
+        // clear when it had to be encrypted: none of its bytes can be trusted.
         Error::SignatureInvalid { .. } | Error::NegotiateValidationFailed { .. } => {
             ShareError::Tampered
         }
@@ -62,8 +65,20 @@ pub(super) fn error(error: Error) -> ShareError {
         // This server does not serve the share.
         Error::ShareRedirected { .. } => ShareError::ShareNotFound,
 
-        // Also a write of the library's own that the server cut short. How
-        // much of it was written is told only in words.
+        Error::ShortWrite { sent, wrote } => ShareError::ShortWrite { sent, wrote },
+        // The first failure was told already, or went to a call that was
+        // dropped.
+        Error::WriterFailed => ShareError::UploadInterrupted,
+        Error::FieldTooLong { field, len, max } => too_long(field, len, max),
+        Error::FileTooLargeForMemory { size } => ShareError::TooLarge {
+            size,
+            // The library does not say how much there was room for: less than
+            // the file, and never more than one buffer can hold.
+            cap: size
+                .saturating_sub(1)
+                .min(u64::try_from(isize::MAX).unwrap_or(u64::MAX)),
+        },
+
         Error::InvalidData { .. } => ShareError::Malformed,
 
         // From calls this crate never makes.
@@ -76,14 +91,36 @@ pub(super) fn error(error: Error) -> ShareError {
         | Error::NamedStreamsUnsupported { .. }
         | Error::StreamDeleteIgnored { .. } => ShareError::Malformed,
 
-        // The library may add errors. One this crate does not know is a reply
-        // it cannot make sense of.
+        // Every error the library has today is named above. It may add some,
+        // and one this crate does not know is a reply it cannot make sense of.
         _ => ShareError::Malformed,
     }
 }
 
 fn refused(reason: ResumeRefusal) -> ShareError {
     ShareError::ResumeRefused(reason)
+}
+
+fn too_long(field: RequestField, len: usize, max: usize) -> ShareError {
+    let count = |bytes: usize| u64::try_from(bytes).unwrap_or(u64::MAX);
+    match field {
+        // Sent as a path from the share's root.
+        RequestField::FileName => ShareError::NameInvalid(NameRefused::PathTooLong),
+        RequestField::SearchPattern
+        | RequestField::SharePath
+        | RequestField::ServerName
+        | RequestField::LockCount
+        | RequestField::SecurityToken
+        | RequestField::ReadChannelInfo => ShareError::FieldTooLong {
+            len: count(len),
+            max: count(max),
+        },
+        // The library may add fields. None is a file's name.
+        _ => ShareError::FieldTooLong {
+            len: count(len),
+            max: count(max),
+        },
+    }
 }
 
 /// What a server status means for the request it answered.
@@ -224,6 +261,9 @@ fn command(command: WireCommand) -> Command {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use smb2::SignatureFailure;
+    use smb2::types::MessageId;
 
     use super::*;
 
@@ -432,6 +472,22 @@ mod tests {
             ),
             (Error::invalid_data(""), ShareError::Malformed),
             (
+                Error::ShortWrite { sent: 9, wrote: 4 },
+                ShareError::ShortWrite { sent: 9, wrote: 4 },
+            ),
+            (Error::WriterFailed, ShareError::UploadInterrupted),
+            (
+                Error::FileTooLargeForMemory { size: 100 },
+                ShareError::TooLarge { size: 100, cap: 99 },
+            ),
+            (
+                Error::FileTooLargeForMemory { size: u64::MAX },
+                ShareError::TooLarge {
+                    size: u64::MAX,
+                    cap: isize::MAX as u64,
+                },
+            ),
+            (
                 Error::DfsReferralRequired {
                     path: String::new(),
                 },
@@ -449,6 +505,52 @@ mod tests {
         ];
         for (from, meaning) in table {
             assert_eq!(error(from), meaning);
+        }
+    }
+
+    #[test]
+    fn a_reply_that_was_not_protected_as_it_had_to_be_is_tampered() {
+        for reason in [
+            SignatureFailure::Missing,
+            SignatureFailure::Mismatch,
+            SignatureFailure::NotEncrypted,
+        ] {
+            let answered = Error::SignatureInvalid {
+                command: WireCommand::Read,
+                message_id: MessageId(7),
+                reason,
+            };
+            assert_eq!(error(answered), ShareError::Tampered, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn what_does_not_fit_a_request_says_whether_it_is_the_name() {
+        let answered = |field| Error::FieldTooLong {
+            field,
+            len: 70_000,
+            max: 65_535,
+        };
+        assert_eq!(
+            error(answered(RequestField::FileName)),
+            ShareError::NameInvalid(NameRefused::PathTooLong)
+        );
+        for field in [
+            RequestField::SearchPattern,
+            RequestField::SharePath,
+            RequestField::ServerName,
+            RequestField::LockCount,
+            RequestField::SecurityToken,
+            RequestField::ReadChannelInfo,
+        ] {
+            assert_eq!(
+                error(answered(field)),
+                ShareError::FieldTooLong {
+                    len: 70_000,
+                    max: 65_535
+                },
+                "{field:?}"
+            );
         }
     }
 

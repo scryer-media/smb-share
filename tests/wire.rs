@@ -399,6 +399,7 @@ scenarios! {
     a_file_being_written_is_in_use;
     a_dropped_upload_can_be_resumed;
     a_resume_is_refused_when_the_file_is_not_the_one;
+    an_upload_is_resumed_only_over_the_bytes_it_wrote;
     abort_removes_the_temporary_file;
     two_uploads_to_one_name_do_not_meet;
     rename_moves_files_and_folders;

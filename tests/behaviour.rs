@@ -4,9 +4,14 @@
 
 mod scenarios;
 
+use std::future::Future;
+use std::ops::Range;
+use std::task::Poll;
+
+use aws_lc_rs::digest::{SHA256, digest};
 use scenarios::{
-    PLAIN, READ_BACK, at, every_call_says_the_connection_is_lost, name, names, path, pattern,
-    read_all, read_work, resume_and_finish, upload_to_checkpoint, work,
+    PLAIN, READ_BACK, REPLACING, at, every_call_says_the_connection_is_lost, name, names, path,
+    pattern, read_all, read_work, resume_and_finish, upload_to_checkpoint, work,
 };
 use smb_share::{
     Checkpoint, Command, CopyAbort, EntryKind, MemoryShare, Placement, Prefer, ReadAhead,
@@ -47,6 +52,7 @@ scenarios! {
     a_file_being_written_is_in_use;
     a_dropped_upload_can_be_resumed;
     a_resume_is_refused_when_the_file_is_not_the_one;
+    an_upload_is_resumed_only_over_the_bytes_it_wrote;
     abort_removes_the_temporary_file;
     two_uploads_to_one_name_do_not_meet;
     rename_moves_files_and_folders;
@@ -680,6 +686,238 @@ async fn a_failed_write_is_the_uploads_answer() {
     }
 }
 
+/// Polls a call once and then drops it. What it answered if that was enough.
+async fn dropped<F: Future>(call: F) -> Option<F::Output> {
+    let mut call = Box::pin(call);
+    std::future::poll_fn(|cx| {
+        Poll::Ready(match call.as_mut().poll(cx) {
+            Poll::Ready(answer) => Some(answer),
+            Poll::Pending => None,
+        })
+    })
+    .await
+}
+
+/// Every call of the upload answers `error`, and nothing is left on the share.
+async fn is_over(
+    mut upload: smb_share::Upload,
+    error: ShareError,
+    share: &Share,
+    dir: &SharePath,
+    left: &[&str],
+) {
+    for _ in 0..2 {
+        assert_eq!(upload.checkpoint().await, Err(error.clone()));
+        assert_eq!(upload.write(b"more").await, Err(error.clone()));
+    }
+    assert_eq!(upload.finish().await, Err(error));
+    assert_eq!(names(share, dir).await, left);
+}
+
+/// The share's own writer forgets each of these at once, and would flush and
+/// finish as if nothing had happened.
+#[tokio::test]
+async fn an_upload_ends_with_a_dropped_write() {
+    let (memory, share, dir) = fresh().await;
+    for stored in [0, 3, u32::MAX] {
+        let mut upload = share.upload(&at(&dir, "file"), PLAIN).await.expect("start");
+        upload.write(b"first").await.expect("write");
+        memory.stall_next_write(stored);
+        assert_eq!(dropped(upload.write(b"second")).await, None);
+        is_over(upload, ShareError::UploadInterrupted, &share, &dir, &[]).await;
+    }
+
+    // Never polled, so nothing was asked for.
+    let mut upload = share.upload(&at(&dir, "file"), PLAIN).await.expect("start");
+    drop(upload.write(b"first"));
+    drop(upload.checkpoint());
+    upload.write(b"second").await.expect("write");
+    upload.finish().await.expect("finish");
+    assert_eq!(read_all(&share, &at(&dir, "file")).await, b"second");
+}
+
+#[tokio::test]
+async fn an_upload_ends_with_a_dropped_checkpoint() {
+    let (memory, share, dir) = fresh().await;
+    let dest = at(&dir, "file");
+    let mut upload = share.upload(&dest, PLAIN).await.expect("start");
+    upload.write(b"bytes").await.expect("write");
+    memory.stall_next_flush();
+    assert_eq!(dropped(upload.checkpoint()).await, None);
+    is_over(upload, ShareError::UploadInterrupted, &share, &dir, &[]).await;
+
+    // The checkpoint before it stays good.
+    let bytes = pattern(5000, 1);
+    let (mut upload, checkpoint) = upload_to_checkpoint(&share, &dest, PLAIN, &bytes, 1000).await;
+    upload.write(&bytes[1000..2000]).await.expect("write");
+    memory.stall_next_flush();
+    assert_eq!(dropped(upload.checkpoint()).await, None);
+    let left = [checkpoint.temp.as_str()];
+    is_over(upload, ShareError::UploadInterrupted, &share, &dir, &left).await;
+    resume_and_finish(&share, &dest, &checkpoint, PLAIN, &bytes).await;
+}
+
+#[tokio::test]
+async fn an_upload_ends_with_the_error_it_answered() {
+    let (memory, share, dir) = fresh().await;
+    let full = ShareError::QuotaExceeded;
+    for on_flush in [false, true] {
+        let mut upload = share.upload(&at(&dir, "file"), PLAIN).await.expect("start");
+        upload.write(b"first").await.expect("write");
+        if on_flush {
+            memory.fail_next_flush(full.clone());
+            assert_eq!(upload.checkpoint().await, Err(full.clone()));
+        } else {
+            memory.fail_next_write(full.clone());
+            assert_eq!(upload.write(b"second").await, Err(full.clone()));
+        }
+        is_over(upload, full.clone(), &share, &dir, &[]).await;
+    }
+    let mut upload = share.upload(&at(&dir, "file"), PLAIN).await.expect("start");
+    memory.short_next_write(2);
+    let short = ShareError::ShortWrite { sent: 5, wrote: 2 };
+    assert_eq!(upload.write(b"bytes").await, Err(short.clone()));
+    is_over(upload, short, &share, &dir, &[]).await;
+}
+
+/// Whatever goes wrong and whoever hears of it, a checkpoint and a finished
+/// file cover only bytes the server took.
+#[tokio::test]
+async fn no_upload_vouches_for_a_byte_the_server_did_not_take() {
+    let (memory, share, dir) = fresh().await;
+    let dest = at(&dir, "file");
+    let (mut resumed, mut finished) = (0, 0);
+    for seed in 1..=300_u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut below = |end: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % end as u64) as usize
+        };
+        let bytes = pattern(20_000, seed);
+        let mut upload = share.upload(&dest, REPLACING).await.expect("start");
+        let mut last: Option<Checkpoint> = None;
+        let mut sent = 0;
+        loop {
+            // One call in ten goes wrong.
+            let fault = below(40);
+            let count = below(4) as u32 * 300;
+            if below(4) == 0 {
+                match fault {
+                    0 | 1 => memory.fail_next_flush(ShareError::NoRoom),
+                    2 | 3 => memory.stall_next_flush(),
+                    _ => {}
+                }
+                let answer = dropped(upload.checkpoint()).await;
+                assert_eq!(matches!(answer, Some(Ok(_))), fault > 3, "seed {seed}");
+                let Some(Ok(checkpoint)) = answer else {
+                    break;
+                };
+                assert_eq!(checkpoint.offset, sent as u64);
+                let of_sent = digest(&SHA256, &bytes[..sent]);
+                assert_eq!(
+                    checkpoint.digest.as_ref().map(|d| &d[..]),
+                    Some(of_sent.as_ref())
+                );
+                let temp = at(&dir, checkpoint.temp.as_str());
+                let held = memory.file_bytes(&temp).expect("the partial file");
+                assert!(held == bytes[..sent], "seed {seed}");
+                assert_eq!(memory.durable_bytes(&temp), Some(sent as u64));
+                last = Some(checkpoint);
+            } else {
+                let len = (1 + below(3000)).min(bytes.len() - sent);
+                match fault {
+                    0 => memory.fail_next_write(ShareError::NoRoom),
+                    1 => memory.short_next_write(count.min(len as u32 - 1)),
+                    2 | 3 => memory.stall_next_write(count),
+                    _ => {}
+                }
+                let answer = dropped(upload.write(&bytes[sent..sent + len])).await;
+                assert_eq!(answer == Some(Ok(())), fault > 3, "seed {seed}");
+                if answer != Some(Ok(())) {
+                    break;
+                }
+                sent += len;
+            }
+            if sent == bytes.len() {
+                break;
+            }
+        }
+
+        if sent == bytes.len() && upload.checkpoint().await.is_ok() {
+            upload.finish().await.expect("nothing went wrong");
+            finished += 1;
+        } else {
+            upload.checkpoint().await.expect_err("it is over");
+            upload.write(b"x").await.expect_err("it is over");
+            upload.finish().await.expect_err("it is over");
+            let Some(checkpoint) = last else {
+                continue;
+            };
+            let mut again = share
+                .resume_upload(&dest, &checkpoint, REPLACING)
+                .await
+                .expect("resume");
+            let rest = checkpoint.offset as usize;
+            again.write(&bytes[rest..]).await.expect("write the rest");
+            again.finish().await.expect("finish");
+            resumed += 1;
+        }
+        assert!(read_all(&share, &dest).await == bytes, "seed {seed}");
+        assert_eq!(names(&share, &dir).await, ["file"]);
+    }
+    assert!(resumed > 20 && finished > 20, "{resumed} and {finished}");
+}
+
+/// What a flush says of a file with this range unknown.
+fn unknown(range: Range<u64>) -> Result<(), ShareError> {
+    Err(ShareError::RangeUnknown {
+        offset: range.start,
+        len: range.end - range.start,
+    })
+}
+
+#[tokio::test]
+async fn a_work_file_says_which_of_its_bytes_are_unknown() {
+    let (memory, share, dir) = fresh().await;
+    let name = at(&dir, "work");
+    let file = work(&share, &name, WorkOpen::CreateNew).await;
+    file.write_at(0, &[1; 100]).await.expect("write");
+    file.flush().await.expect("flush");
+
+    memory.stall_next_write(5);
+    assert_eq!(dropped(file.write_at(20, &[2; 10])).await, None);
+    memory.fail_next_write(ShareError::QuotaExceeded);
+    assert_eq!(
+        file.write_at(60, &[2; 10]).await,
+        Err(ShareError::QuotaExceeded)
+    );
+    // These sent nothing.
+    drop(file.write_at(80, &[2; 10]));
+    file.write_at(u64::MAX, b"x").await.expect_err("too far");
+    assert_eq!(file.unknown_ranges(), [20..30, 60..70]);
+
+    // The rest is as durable as it gets.
+    file.write_at(100, &[1; 10]).await.expect("write");
+    assert_eq!(file.flush().await, unknown(20..30));
+    assert_eq!(memory.durable_bytes(&name), Some(110));
+
+    file.write_at(18, &[3; 7]).await.expect("write");
+    assert_eq!(file.flush().await, unknown(25..30));
+    file.write_at(25, &[3; 5]).await.expect("write");
+    assert_eq!(file.flush().await, unknown(60..70));
+    file.set_len(64).await.expect("shrink");
+    assert_eq!(file.flush().await, unknown(60..64));
+    file.set_len(60).await.expect("shrink");
+    file.flush().await.expect("everything is known");
+    assert_eq!(file.unknown_ranges(), Vec::<Range<u64>>::new());
+
+    let mut expected = vec![1; 60];
+    expected[18..30].fill(3);
+    assert_eq!(read_work(&file, 0, 100).await, expected);
+}
+
 #[tokio::test]
 async fn running_out_of_room_is_no_room() {
     let memory = MemoryShare::new(1000);
@@ -820,6 +1058,7 @@ async fn a_read_only_file_is_not_replaced() {
 async fn a_checkpoint_that_does_not_decode_is_an_error() {
     let checkpoint = Checkpoint {
         offset: 0x0102_0304_0506_0708,
+        digest: Some([0xAB; 32]),
         identity: smb_share::FileIdentity {
             volume: u64::MAX,
             file: 7,
@@ -829,6 +1068,7 @@ async fn a_checkpoint_that_does_not_decode_is_an_error() {
     let saved = checkpoint.to_bytes();
     let read = Checkpoint::from_bytes(&saved).expect("a round trip");
     assert_eq!(read.offset, checkpoint.offset);
+    assert_eq!(read.digest, checkpoint.digest);
     assert_eq!(read.identity, checkpoint.identity);
     assert_eq!(read.temp, checkpoint.temp);
 
