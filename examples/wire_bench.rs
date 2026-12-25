@@ -697,11 +697,11 @@ async fn run(case: &str, rig: &Rig, arguments: &[String]) {
             let bytes = noise(1024 * 1024);
             let length = number(0);
             rig.measure("digest", 1, async {
-                let mut hash = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+                let mut crc = crc_turbo::Digest::new(crc_turbo::CrcAlgorithm::Crc64Nvme);
                 for _ in 0..length / bytes.len() as u64 {
-                    hash.update(&bytes);
+                    crc.update(&bytes);
                 }
-                std::hint::black_box(hash.finish());
+                std::hint::black_box(crc.finalize());
                 length
             })
             .await;

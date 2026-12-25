@@ -8,7 +8,7 @@ use std::future::Future;
 use std::ops::Range;
 use std::task::Poll;
 
-use aws_lc_rs::digest::{SHA256, digest};
+use crc_turbo::{CrcAlgorithm, checksum};
 use scenarios::{
     PLAIN, READ_BACK, REPLACING, at, every_call_says_the_connection_is_lost, name, names, path,
     pattern, read_all, read_work, resume_and_finish, upload_to_checkpoint, work,
@@ -19,6 +19,11 @@ use smb_share::{
 };
 
 const ROOM: u64 = 64 * 1024 * 1024;
+
+/// What a checkpoint says about the bytes before it.
+fn crc(bytes: &[u8]) -> u64 {
+    checksum(CrcAlgorithm::Crc64Nvme, bytes)
+}
 
 /// An empty share, a connection to it, and an empty folder on it.
 async fn fresh() -> (MemoryShare, Share, SharePath) {
@@ -524,6 +529,35 @@ async fn a_resumed_read_back_checks_the_part_written_before() {
     assert_eq!(names(&share, &dir).await, Vec::<String>::new());
 }
 
+/// The checksum goes on over every resume as if there had been none.
+#[tokio::test]
+async fn an_upload_resumed_again_and_again_keeps_the_checksum_of_the_whole() {
+    let (_, share, dir) = fresh().await;
+    let dest = at(&dir, "file");
+    let bytes = pattern(300_001, 6);
+    let (mut upload, mut checkpoint) =
+        upload_to_checkpoint(&share, &dest, READ_BACK, &bytes, 0).await;
+    let mut sent = 0;
+    for until in [1, 70_000, 70_000, 299_990] {
+        drop(upload);
+        let saved = Checkpoint::from_bytes(&checkpoint.to_bytes()).expect("readable");
+        upload = share
+            .resume_upload(&dest, &saved, READ_BACK)
+            .await
+            .expect("resume");
+        for chunk in bytes[sent..until].chunks(9_999) {
+            upload.write(chunk).await.expect("write");
+        }
+        checkpoint = upload.checkpoint().await.expect("checkpoint");
+        assert_eq!(checkpoint.offset, until as u64);
+        assert_eq!(checkpoint.digest, Some(crc(&bytes[..until])));
+        sent = until;
+    }
+    drop(upload);
+    resume_and_finish(&share, &dest, &checkpoint, READ_BACK, &bytes).await;
+    assert_eq!(names(&share, &dir).await, ["file"]);
+}
+
 #[tokio::test]
 async fn a_share_without_copies_starts_none() {
     let (memory, share, dir) = fresh().await;
@@ -815,11 +849,7 @@ async fn no_upload_vouches_for_a_byte_the_server_did_not_take() {
                     break;
                 };
                 assert_eq!(checkpoint.offset, sent as u64);
-                let of_sent = digest(&SHA256, &bytes[..sent]);
-                assert_eq!(
-                    checkpoint.digest.as_ref().map(|d| &d[..]),
-                    Some(of_sent.as_ref())
-                );
+                assert_eq!(checkpoint.digest, Some(crc(&bytes[..sent])));
                 let temp = at(&dir, checkpoint.temp.as_str());
                 let held = memory.file_bytes(&temp).expect("the partial file");
                 assert!(held == bytes[..sent], "seed {seed}");
@@ -1058,7 +1088,7 @@ async fn a_read_only_file_is_not_replaced() {
 async fn a_checkpoint_that_does_not_decode_is_an_error() {
     let checkpoint = Checkpoint {
         offset: 0x0102_0304_0506_0708,
-        digest: Some([0xAB; 32]),
+        digest: Some(0xABAB_ABAB_ABAB_ABAB),
         identity: smb_share::FileIdentity {
             volume: u64::MAX,
             file: 7,

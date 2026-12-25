@@ -354,11 +354,14 @@ pub async fn an_upload_is_resumed_only_over_the_bytes_it_wrote(share: &Share, di
     let (mut first, mut last) = (written.to_vec(), written.to_vec());
     first[0] ^= 1;
     last[199_999] ^= 0x80;
+    let mut swapped = written.to_vec();
+    swapped[..100_000].rotate_left(50_000);
     let short = ShareError::ResumeRefused(ResumeRefusal::Truncated { length: 199_999 });
     for (held, refusal) in [
         (hole.as_slice(), &differs),
         (first.as_slice(), &differs),
         (last.as_slice(), &differs),
+        (swapped.as_slice(), &differs),
         (&written[..199_999], &short),
     ] {
         overwrite(share, &temp, held).await;
@@ -1512,7 +1515,7 @@ pub async fn every_call_says_the_connection_is_lost(share: &Share, dir: &SharePa
     let lost = ShareError::ConnectionLost;
     let checkpoint = Checkpoint {
         offset: 0,
-        digest: Some([0; 32]),
+        digest: Some(0),
         identity: smb_share::FileIdentity { volume: 1, file: 1 },
         temp: name("temp"),
     };

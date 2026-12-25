@@ -430,8 +430,8 @@ impl Share {
     /// `IsALink` when a link has the temporary file's name.
     ///
     /// This first reads the file up to that offset, whatever
-    /// [`UploadOptions::verify`] says, and compares its SHA-256 with the
-    /// checkpoint's. Nothing is changed on the share before they agree:
+    /// [`UploadOptions::verify`] says, and compares its CRC-64/NVME with
+    /// the checkpoint's. Nothing is changed on the share before they agree:
     /// `ResumeRefused` with `ContentDiffers` when they do not, and with
     /// `Unverifiable` when the checkpoint was saved before there was a digest.
     /// The partial file stays where it is after either.
