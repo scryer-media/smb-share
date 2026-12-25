@@ -15,6 +15,9 @@ not (
       test(/^tests::/)
       | test(/every_prefix/)
       | test(=engine::ahead::tests::a_whole_file_comes_in_order_and_nothing_past_its_end_is_asked_for)
+      | test(=engine::wire::framing::tests::the_wire_has_the_header_and_the_message_however_writes_end)
+      | test(=engine::wire::framing::tests::the_wire_is_the_same_for_any_sizes_and_any_ends)
+      | test(=engine::wire::framing::tests::a_message_takes_no_more_writes_than_it_needs)
       | test(=upload::tests::a_destination_always_gets_the_same_first_temporary_name)
       | (
           test(/^engine::wire::(tests|copy|ops|small|streams|work)::/)

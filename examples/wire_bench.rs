@@ -1,6 +1,6 @@
 //! Measures one thing against a real server and prints it as one line of JSON.
 //!
-//! `wire_bench <address:port> <password file> <default|signed|encrypted> <case> [arguments]`
+//! `wire_bench <address:port> <password file> <default|signed|encrypted|guest> <case> [arguments]`
 //!
 //! | case | arguments |
 //! | --- | --- |
@@ -9,6 +9,8 @@
 //! | `work-read` | path, bytes a read |
 //! | `probe` | path, spots, bytes asked for at each, bytes fetched at least |
 //! | `upload` | path, length, bytes a write, `size` or `readback` |
+//! | `sessions-read` | folder, files, bytes a read, sessions |
+//! | `sessions-upload` | folder, files, bytes a file, bytes a write, sessions |
 //! | `work-write` | path, length, bytes a write, writers |
 //! | `stat` | path, times, at once |
 //! | `list` | path |
@@ -17,7 +19,11 @@
 //! | `copy` | from, to, `whole` or `stepped` |
 //! | `digest` | bytes (needs no server; the first three are ignored) |
 //!
-//! It signs in as `rig` to the share `media`, as `testing/samba` sets them up.
+//! It signs in as `rig` to the share `media`, as `testing/samba` sets them up,
+//! or with `guest` as a guest to the share `public`, where nothing is protected.
+//! The `sessions-` cases share the files `0`, `1` and so on in a folder out
+//! among sessions with a connection each, so the bytes moved are the same
+//! however many sessions there are.
 //! `frames` are messages sent; `turns` are those sent when no answer was
 //! awaited, so on a network each costs at least one round trip. With
 //! encryption, `turns` is too high when requests overlap: an answer that only
@@ -29,7 +35,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::process::Command;
@@ -53,6 +59,8 @@ enum Protect {
     Default,
     Signed,
     Encrypted,
+    /// Signed in as a guest, who has no key to protect anything with.
+    Guest,
 }
 
 /// What went over every connection.
@@ -214,19 +222,18 @@ impl AsyncRead for Counted {
     }
 }
 
-impl AsyncWrite for Counted {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let written = Pin::new(&mut self.stream).poll_write(cx, buf);
-        if let Poll::Ready(Ok(count)) = &written {
-            let Self { counts, out, .. } = &mut *self;
-            counts.writes.fetch_add(1, Ordering::SeqCst);
-            counts.bytes_out.fetch_add(*count as u64, Ordering::SeqCst);
+impl Counted {
+    /// Counts one write that took the first `count` bytes of `bufs`.
+    fn wrote(&mut self, bufs: &[IoSlice<'_>], count: usize) {
+        let Self { counts, out, .. } = self;
+        counts.writes.fetch_add(1, Ordering::SeqCst);
+        counts.bytes_out.fetch_add(count as u64, Ordering::SeqCst);
+        let mut left = count;
+        for buf in bufs {
+            let taken = buf.len().min(left);
+            left -= taken;
             out.follow(
-                &buf[..*count],
+                &buf[..taken],
                 || {
                     let sent = counts.frames.fetch_add(1, Ordering::SeqCst);
                     let awaited = sent.saturating_sub(counts.answers.load(Ordering::SeqCst));
@@ -245,7 +252,36 @@ impl AsyncWrite for Counted {
                 },
             );
         }
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.stream).poll_write(cx, buf);
+        if let Poll::Ready(Ok(count)) = &written {
+            self.wrote(&[IoSlice::new(buf)], *count);
+        }
         written
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(count)) = &written {
+            self.wrote(bufs, *count);
+        }
+        written
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -292,20 +328,23 @@ impl Rig {
             to: self.to,
             counts: Arc::clone(&self.counts),
         };
+        let (share, user) = match self.protection {
+            Protect::Guest => ("public", Credentials::new("Guest", "", "")),
+            _ => ("media", Credentials::new("rig", self.password.clone(), "")),
+        };
         let target = ShareTarget {
             host: self.to.ip().to_string(),
             port: self.to.port(),
-            share: "media".to_owned(),
+            share: share.to_owned(),
         };
         let options = ConnectOptions {
             require_encryption: self.protection == Protect::Encrypted,
             slow_signing: match self.protection {
                 Protect::Default => SlowSigning::EncryptInstead,
-                Protect::Signed | Protect::Encrypted => SlowSigning::Sign,
+                Protect::Signed | Protect::Encrypted | Protect::Guest => SlowSigning::Sign,
             },
             max_frame_bytes: 16 * 1024 * 1024,
         };
-        let user = Credentials::new("rig", self.password.clone(), "");
         Share::connect(Arc::new(dialer), target, user, options)
             .await
             .unwrap()
@@ -513,6 +552,95 @@ async fn upload(rig: &Rig, to: &str, length: u64, piece: usize, verify: Verify) 
     .await;
 }
 
+/// Runs `one` on a session of its own for each of `sessions`, with that
+/// session's share of the files, and returns the bytes they moved.
+async fn on_sessions<F>(
+    rig: &Rig,
+    name: &str,
+    files: u64,
+    sessions: u64,
+    one: impl Fn(Share, Vec<u64>) -> F,
+) where
+    F: Future<Output = u64> + Send + 'static,
+{
+    let mut shares = Vec::new();
+    for _ in 0..sessions {
+        shares.push(rig.connect().await);
+    }
+    eprintln!("{:?}", shares[0].capabilities());
+    rig.measure(name, files, async {
+        let mut tasks = Vec::new();
+        for (first, share) in (0..).zip(shares) {
+            let own = (first..files).step_by(sessions as usize).collect();
+            tasks.push(tokio::spawn(one(share, own)));
+        }
+        let mut moved = 0;
+        for task in tasks {
+            moved += task.await.unwrap();
+        }
+        moved
+    })
+    .await;
+}
+
+async fn sessions_read(rig: &Rig, folder: &str, files: u64, piece: u32, sessions: u64) {
+    let name = format!("sessions-read piece={piece} sessions={sessions}");
+    on_sessions(rig, &name, files, sessions, |share, own| {
+        let folder = folder.to_owned();
+        async move {
+            let mut moved = 0;
+            for number in own {
+                let from = path(&format!("{folder}/{number}"));
+                let file = share.open_read(&from).await.unwrap();
+                let mut at = 0;
+                while at < file.size() {
+                    at += file.read_at(at, piece).await.unwrap().len() as u64;
+                }
+                file.close().await;
+                moved += at;
+            }
+            moved
+        }
+    })
+    .await;
+}
+
+async fn sessions_upload(
+    rig: &Rig,
+    folder: &str,
+    files: u64,
+    length: u64,
+    piece: usize,
+    sessions: u64,
+) {
+    let bytes = Arc::new(noise(piece));
+    let name = format!("sessions-upload piece={piece} sessions={sessions}");
+    on_sessions(rig, &name, files, sessions, |share, own| {
+        let (folder, bytes) = (folder.to_owned(), Arc::clone(&bytes));
+        async move {
+            let mut moved = 0;
+            for number in own {
+                let options = UploadOptions {
+                    verify: Verify::SizeOnly,
+                    modified: None,
+                    replace: true,
+                };
+                let to = path(&format!("{folder}/{number}"));
+                let mut upload = share.upload(&to, options).await.unwrap();
+                let mut left = length;
+                while left > 0 {
+                    let step = left.min(bytes.len() as u64);
+                    upload.write(&bytes[..step as usize]).await.unwrap();
+                    left -= step;
+                }
+                moved += upload.finish().await.unwrap().size;
+            }
+            moved
+        }
+    })
+    .await;
+}
+
 async fn work_write(rig: &Rig, to: &str, length: u64, piece: usize, writers: u64) {
     let share = rig.connect().await;
     let file = Arc::new(
@@ -678,6 +806,13 @@ async fn run(case: &str, rig: &Rig, arguments: &[String]) {
             };
             upload(rig, text(0), number(1), small_number(2) as usize, verify).await;
         }
+        "sessions-read" => {
+            sessions_read(rig, text(0), number(1), small_number(2), number(3)).await;
+        }
+        "sessions-upload" => {
+            let piece = small_number(3) as usize;
+            sessions_upload(rig, text(0), number(1), number(2), piece, number(4)).await;
+        }
         "work-write" => {
             work_write(rig, text(0), number(1), small_number(2) as usize, number(3)).await;
         }
@@ -714,7 +849,7 @@ fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let [to, password, protection, case, rest @ ..] = arguments.as_slice() else {
         panic!(
-            "wire_bench <address:port> <password file> <default|signed|encrypted> <case> [arguments]"
+            "wire_bench <address:port> <password file> <default|signed|encrypted|guest> <case> [arguments]"
         );
     };
     let rig = Rig {
@@ -724,6 +859,7 @@ fn main() {
             "default" => Protect::Default,
             "signed" => Protect::Signed,
             "encrypted" => Protect::Encrypted,
+            "guest" => Protect::Guest,
             other => panic!("no such protection: {other}"),
         },
         counts: Arc::default(),
