@@ -21,6 +21,7 @@
 //!
 //! It signs in as `rig` to the share `media`, as `testing/samba` sets them up,
 //! or with `guest` as a guest to the share `public`, where nothing is protected.
+//! `SMB_SHARE_USER` and `SMB_SHARE_NAME` give another user and share.
 //! The `sessions-` cases share the files `0`, `1` and so on in a folder out
 //! among sessions with a connection each, so the bytes moved are the same
 //! however many sessions there are.
@@ -314,6 +315,10 @@ impl ShareDial for Dialer {
     }
 }
 
+fn setting_or(name: &str, usual: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| usual.to_owned())
+}
+
 /// How to reach the server, and what was sent to it.
 struct Rig {
     to: SocketAddr,
@@ -330,12 +335,20 @@ impl Rig {
         };
         let (share, user) = match self.protection {
             Protect::Guest => ("public", Credentials::new("Guest", "", "")),
-            _ => ("media", Credentials::new("rig", self.password.clone(), "")),
+            _ => (
+                "media",
+                Credentials::new(
+                    &setting_or("SMB_SHARE_USER", "rig"),
+                    self.password.clone(),
+                    "",
+                ),
+            ),
         };
+        let share = setting_or("SMB_SHARE_NAME", share);
         let target = ShareTarget {
             host: self.to.ip().to_string(),
             port: self.to.port(),
-            share: share.to_owned(),
+            share,
         };
         let options = ConnectOptions {
             require_encryption: self.protection == Protect::Encrypted,

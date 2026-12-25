@@ -1,4 +1,5 @@
-//! The behaviour of a share, against the Samba servers in `testing/samba`.
+//! The behaviour of a share, against the Samba servers in `testing/samba` or a server that is
+//! there already, for which `testing/external` has a script.
 //!
 //! Every test is ignored unless asked for, and needs a server that `up.sh` starts. `test.sh` runs
 //! them against one, as this does:
@@ -9,6 +10,11 @@
 //! SMB_SHARE_GUESTS=no SMB_SHARE_ANONYMOUS=no-share \
 //!   cargo test --locked --test wire -- --ignored --nocapture
 //! ```
+//!
+//! Another server's account and shares are not those of `testing/samba`. These name them:
+//! `SMB_SHARE_USER`, `SMB_SHARE_NAME` (written to), `SMB_SHARE_LOCKED` (read only, and empty),
+//! `SMB_SHARE_NAMES` (a share, or a folder on one, with the files `seed.sh` puts in `names`) and
+//! `SMB_SHARE_LISTED` (every share that is no secret, with commas between them).
 //!
 //! Lines that start with `VERIFY` say what the server should hold; `verify.sh` checks them.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -37,13 +43,22 @@ use smb_share::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-const USER: &str = "rig";
-const SHARE: &str = "media";
-
 fn setting(key: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| {
-        panic!("{key} is not set: start testing/samba/up.sh and see the top of tests/wire.rs")
-    })
+    std::env::var(key).unwrap_or_else(|_| panic!("{key} is not set: see the top of tests/wire.rs"))
+}
+
+/// A setting that is what `testing/samba` has unless it is given.
+fn setting_or(key: &str, samba: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| samba.to_owned())
+}
+
+fn user() -> String {
+    setting_or("SMB_SHARE_USER", "rig")
+}
+
+/// The share the tests write to.
+fn main_share() -> String {
+    setting_or("SMB_SHARE_NAME", "media")
 }
 
 fn address() -> SocketAddr {
@@ -67,6 +82,8 @@ enum Encryption {
     Offered,
     /// Whether the client asks or not.
     Always,
+    /// As offered, and the share the tests write to is encrypted whether the client asks or not.
+    Share,
 }
 
 fn encryption() -> Encryption {
@@ -74,7 +91,8 @@ fn encryption() -> Encryption {
         "off" => Encryption::Off,
         "offered" => Encryption::Offered,
         "always" => Encryption::Always,
-        other => panic!("SMB_SHARE_ENCRYPTION is {other}, not off, offered or always"),
+        "share" => Encryption::Share,
+        other => panic!("SMB_SHARE_ENCRYPTION is {other}, not off, offered, always or share"),
     }
 }
 
@@ -133,7 +151,7 @@ fn anonymous() -> Anonymous {
 /// Whether the server encrypts a connection that does not ask for it.
 fn encrypted() -> bool {
     match encryption() {
-        Encryption::Off | Encryption::Offered => false,
+        Encryption::Off | Encryption::Offered | Encryption::Share => false,
         Encryption::Always => true,
     }
 }
@@ -141,7 +159,9 @@ fn encrypted() -> bool {
 /// What a connection has that insists on nothing.
 fn by_default() -> (Protection, ProtectionCause) {
     match encryption() {
-        Encryption::Always => (Protection::Encrypted, ProtectionCause::ServerRequired),
+        Encryption::Always | Encryption::Share => {
+            (Protection::Encrypted, ProtectionCause::ServerRequired)
+        }
         Encryption::Offered if dialect() == Dialect::Smb3_1_1 && !signs_fast() => {
             (Protection::Encrypted, ProtectionCause::SlowSigning)
         }
@@ -152,7 +172,7 @@ fn by_default() -> (Protection, ProtectionCause) {
 }
 
 fn credentials() -> Credentials {
-    Credentials::new(USER, password(), "")
+    Credentials::new(user(), password(), "")
 }
 
 fn target(share: &str) -> ShareTarget {
@@ -201,10 +221,12 @@ struct Wire {
 /// Everything a connection sent.
 type Sent = Arc<Mutex<Vec<u8>>>;
 
-/// What every request after the sign-in has. They must all have the same.
+/// What every request after the sign-in has. They must all have the same, but for the one that
+/// opens a share that encrypts by itself: only its answer says so, and it goes out signed.
 fn protection(sent: &Sent) -> Protection {
     const NEGOTIATE: u16 = 0;
     const SESSION_SETUP: u16 = 1;
+    const TREE_CONNECT: u16 = 3;
     const SIGNED: u32 = 0x0000_0008;
 
     let sent = sent.lock().unwrap();
@@ -221,6 +243,9 @@ fn protection(sent: &Sent) -> Protection {
                 let flags = u32::from_le_bytes(frame[16..20].try_into().unwrap());
                 match command {
                     NEGOTIATE | SESSION_SETUP => continue,
+                    TREE_CONNECT if encryption() == Encryption::Share && flags & SIGNED != 0 => {
+                        continue;
+                    }
                     _ if flags & SIGNED != 0 => Protection::Signed,
                     _ => Protection::Unprotected,
                 }
@@ -309,7 +334,7 @@ async fn connect_to(share: &str) -> Share {
 }
 
 async fn connect() -> Share {
-    connect_to(SHARE).await
+    connect_to(&main_share()).await
 }
 
 async fn connect_with_switch() -> (Share, Arc<Switch>) {
@@ -319,7 +344,7 @@ async fn connect_with_switch() -> (Share, Arc<Switch>) {
             switch: Arc::clone(&switch),
             sent: None,
         }),
-        target(SHARE),
+        target(&main_share()),
         credentials(),
         options(encrypted()),
     )
@@ -377,7 +402,7 @@ fn verify_inode(file: &SharePath, inode: u64) {
 macro_rules! scenarios {
     ($($name:ident $(($($extra:expr),+))?;)+) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[ignore = "needs the Samba rig"]
+        #[ignore = "needs a server"]
         async fn $name() {
             let share = connect().await;
             let dir = own_folder(&share, stringify!($name)).await;
@@ -438,7 +463,7 @@ scenarios! {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn a_long_listing_comes_in_batches() {
     let share = connect().await;
     let dir = own_folder(&share, "a_long_listing").await;
@@ -447,7 +472,7 @@ async fn a_long_listing_comes_in_batches() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn the_server_holds_what_was_placed() {
     let share = connect().await;
     let dir = own_folder(&share, "the_server_holds").await;
@@ -479,7 +504,7 @@ async fn the_server_holds_what_was_placed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn an_upload_resumes_after_the_connection_is_cut() {
     let bytes = pattern(12_000_000, 12);
     for (file, options) in [("size", PLAIN), ("read-back", READ_BACK)] {
@@ -511,7 +536,7 @@ async fn an_upload_resumes_after_the_connection_is_cut() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn a_cut_connection_ends_open_files_and_listings_too() {
     let (share, switch) = connect_with_switch().await;
     let dir = own_folder(&share, "a_cut").await;
@@ -552,7 +577,7 @@ async fn cancel_after<F: Future>(polls: usize, future: F) {
 
 /// Nothing is removed by name after a cut, so the partial file stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn a_copy_whose_connection_is_cut_cannot_confirm_its_removal() {
     let (share, switch) = connect_with_switch().await;
     let dir = own_folder(&share, "a_cut_copy").await;
@@ -577,7 +602,7 @@ async fn a_copy_whose_connection_is_cut_cannot_confirm_its_removal() {
 
 /// After a call is dropped part-way, the share answers correctly or says the connection is lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn a_dropped_call_leaves_the_share_correct_or_lost() {
     let bytes = pattern(3_000_000, 13);
     let mut share = connect().await;
@@ -640,9 +665,9 @@ async fn a_dropped_call_leaves_the_share_correct_or_lost() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn the_connection_is_what_the_server_was_set_to() {
-    let (share, sent) = connect_as(SHARE, credentials(), options(encrypted()))
+    let (share, sent) = connect_as(&main_share(), credentials(), options(encrypted()))
         .await
         .expect("connect");
     let capabilities = share.capabilities();
@@ -666,10 +691,10 @@ async fn the_connection_is_what_the_server_was_set_to() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn encryption_is_had_or_refused() {
     let connect = async |options| {
-        let (share, sent) = connect_as(SHARE, credentials(), options).await?;
+        let (share, sent) = connect_as(&main_share(), credentials(), options).await?;
         share.free_space().await?;
         let protection = protection(&sent);
         assert_eq!(share.capabilities().protection, protection);
@@ -695,6 +720,7 @@ async fn encryption_is_had_or_refused() {
     let (expected_asked, expected_unasked, expected_declined) = match encryption() {
         Encryption::Off => (unavailable, signed.clone(), signed),
         Encryption::Offered => (insisted, Ok(by_default()), signed),
+        Encryption::Share => (insisted, Ok(by_default()), Ok(by_default())),
         Encryption::Always if can_encrypt => (insisted, Ok(by_default()), Ok(by_default())),
         Encryption::Always => (unavailable, refused.clone(), refused),
     };
@@ -705,7 +731,7 @@ async fn encryption_is_had_or_refused() {
 
 /// A guest has no key to sign or encrypt with, so nothing a guest sends is protected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn guests_are_let_in_or_refused() {
     for (user, sign_in) in [("Guest", SignIn::Guest), ("", SignIn::Anonymous)] {
         let connect = async |encrypt| {
@@ -744,7 +770,7 @@ async fn guests_are_let_in_or_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn a_connection_that_cannot_be_made_says_why() {
     let connect = |share: &str, credentials| {
         Share::connect(
@@ -755,15 +781,21 @@ async fn a_connection_that_cannot_be_made_says_why() {
         )
     };
     assert_eq!(
-        connect(SHARE, Credentials::new(USER, "not the password", ""))
-            .await
-            .err(),
+        connect(
+            &main_share(),
+            Credentials::new(user(), "not the password", "")
+        )
+        .await
+        .err(),
         Some(ShareError::SignInRefused)
     );
     assert_eq!(
-        connect(SHARE, Credentials::new("nobody-here", password(), ""))
-            .await
-            .err(),
+        connect(
+            &main_share(),
+            Credentials::new("nobody-here", password(), "")
+        )
+        .await
+        .err(),
         Some(if guests() {
             ShareError::GuestRefused
         } else {
@@ -777,7 +809,7 @@ async fn a_connection_that_cannot_be_made_says_why() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn only_visible_disk_shares_are_listed() {
     let address = address();
     let mut shares = Share::list_shares(
@@ -789,16 +821,20 @@ async fn only_visible_disk_shares_are_listed() {
     .await
     .expect("list the shares");
     shares.sort();
-    let mut expected = vec!["locked", "media", "names", "sensitive", "small"];
-    if guests() {
-        expected.insert(3, "public");
-    }
+    let samba = if guests() {
+        "locked,media,names,public,sensitive,small"
+    } else {
+        "locked,media,names,sensitive,small"
+    };
+    let expected = setting_or("SMB_SHARE_LISTED", samba);
+    let mut expected: Vec<_> = expected.split(',').collect();
+    expected.sort_unstable();
     assert_eq!(shares, expected);
 }
 
 /// `up.sh` puts the files there. Their names were not sent by this crate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn names_of_any_script_and_length_are_listed_and_opened() {
     let mut expected = [
         "Ünïcödé – año/Été à Paris.mkv".to_owned(),
@@ -813,9 +849,11 @@ async fn names_of_any_script_and_length_are_listed_and_opened() {
     ];
     expected.sort();
 
-    let share = connect_to("names").await;
+    let place = setting_or("SMB_SHARE_NAMES", "names");
+    let (share, top) = place.split_once('/').unwrap_or((&place, ""));
+    let share = connect_to(share).await;
     let mut files = Vec::new();
-    let mut dirs = vec![path("")];
+    let mut dirs = vec![path(top)];
     while let Some(dir) = dirs.pop() {
         for (name, entry) in entries(&share, &dir).await {
             let found = at(&dir, &name);
@@ -823,7 +861,9 @@ async fn names_of_any_script_and_length_are_listed_and_opened() {
                 EntryKind::Dir => dirs.push(found),
                 EntryKind::File => {
                     assert_eq!(read_all(&share, &found).await, b"found\n", "{found}");
-                    files.push(found.to_string());
+                    let found = found.to_string();
+                    let below = found.strip_prefix(top).expect("inside the folder");
+                    files.push(below.trim_start_matches('/').to_owned());
                 }
                 other => panic!("{found} is a {other:?}"),
             }
@@ -834,7 +874,7 @@ async fn names_of_any_script_and_length_are_listed_and_opened() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn a_case_sensitive_share_tells_names_apart() {
     let share = connect_to("sensitive").await;
     let dir = own_folder(&share, "a_case_sensitive_share").await;
@@ -856,9 +896,9 @@ async fn a_case_sensitive_share_tells_names_apart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn a_share_without_write_access_denies_it() {
-    let share = connect_to("locked").await;
+    let share = connect_to(&setting_or("SMB_SHARE_LOCKED", "locked")).await;
     assert_eq!(names(&share, &path("")).await, Vec::<String>::new());
     assert_eq!(
         share.create_dir(&path("dir")).await,
@@ -890,7 +930,7 @@ async fn a_share_without_write_access_denies_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn a_new_file_in_a_missing_folder_is_not_found() {
     let share = connect().await;
     let dir = own_folder(&share, "a_missing_folder").await;
@@ -903,7 +943,7 @@ async fn a_new_file_in_a_missing_folder_is_not_found() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn a_full_share_is_no_room() {
     let share = connect_to("small").await;
     let dir = own_folder(&share, "a_full_share").await;
@@ -930,7 +970,7 @@ async fn a_full_share_is_no_room() {
 
 /// `up.sh` puts the file there, since no call here sets the attribute. It can be used once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn a_read_only_file_stays_until_it_is_cleared() {
     let share = connect().await;
     let file = path("seed/read-only");
@@ -944,7 +984,7 @@ async fn a_read_only_file_stays_until_it_is_cleared() {
 
 /// `up.sh` puts the file there: zeros but for two markers, one just past 4 GiB and one at the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the Samba rig"]
+#[ignore = "needs a server"]
 async fn offsets_past_four_gibibytes_reach_the_right_bytes() {
     const FOUR_GIB: u64 = 4 << 30;
     const END: u64 = 5 << 30;
