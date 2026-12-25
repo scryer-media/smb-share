@@ -1,0 +1,341 @@
+name: ci
+
+# The tree's hygiene, fmt, clippy, docs, the tests on each platform, the check
+# for the Android targets, Miri, the example programs, and the wire tests
+# against each Samba server that testing/samba sets up. `ci-complete` is the
+# one required check: it fails unless every lane succeeded.
+
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: smb-share-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The same as rust-toolchain.toml, which `hygiene` checks.
+  RUST_TOOLCHAIN: 1.97.1
+  # Miri needs a nightly; pinned, so a run is reproducible and a nightly
+  # regression is not mistaken for a finding.
+  NIGHTLY_TOOLCHAIN: nightly-2026-09-01
+  # On Windows, AWS-LC's assembly takes NASM. Where there is none, its build
+  # uses the objects that come with the crate.
+  AWS_LC_SYS_PREBUILT_NASM: 1
+
+jobs:
+  hygiene:
+    name: hygiene
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: One toolchain everywhere
+        run: |
+          set -eu
+          channel="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          if [ "$channel" != "$RUST_TOOLCHAIN" ]; then
+            echo "rust-toolchain.toml has $channel, this workflow has $RUST_TOOLCHAIN" >&2
+            exit 1
+          fi
+      - name: No binary files
+        run: |
+          set -eu
+          # Whatever Git counts as binary, by content rather than extension.
+          empty="$(git hash-object -t tree /dev/null)"
+          binary="$(git diff --numstat "$empty" HEAD | awk '$1 == "-" { print $3 }')"
+          if [ -n "$binary" ]; then
+            echo "binary files are generated, never committed:" >&2
+            echo "$binary" >&2
+            exit 1
+          fi
+      - name: No personal home paths
+        run: |
+          set -eu
+          # A home path names its account; only the conventional placeholders
+          # may appear. The
+          # bracketed letters keep this file from matching itself.
+          found="$(git grep -nIE '(/U[s]ers/|/h[o]me/|[Cc]:[\\/][Uu]sers[\\/])[A-Za-z0-9._-]+' \
+            | grep -vE '(/U[s]ers/|/h[o]me/|[Cc]:[\\/][Uu]sers[\\/])(example|user|username|youruser|your-user|someuser|testuser|test-user|alice|bob|runner)([^A-Za-z0-9._-]|$)' || true)"
+          if [ -n "$found" ]; then
+            echo "personal paths are not committed:" >&2
+            echo "$found" >&2
+            exit 1
+          fi
+      - name: No credentials
+        run: |
+          set -eu
+          # Token shapes with a fixed prefix: private keys, GitHub, AWS,
+          # Slack, crates.io and OpenAI-style keys.
+          found="$(git grep -nIE -- '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|cio[A-Za-z0-9]{32}|sk-[A-Za-z0-9]{32,}' || true)"
+          if [ -n "$found" ]; then
+            echo "credential-shaped strings are not committed:" >&2
+            echo "$found" | cut -c1-80 >&2
+            exit 1
+          fi
+
+  fmt:
+    name: fmt
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: clippy-${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-26.04
+          - platform: linux-aarch64
+            runner: ubuntu-26.04-arm
+          - platform: macos-aarch64
+            runner: macos-15
+          - platform: windows-x86_64
+            runner: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      - name: All features
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: No default features
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+
+  docs:
+    name: docs
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - run: cargo doc --locked --no-deps --all-features
+
+  # The tests in tests/wire.rs need a server and are ignored here; `samba` runs
+  # them.
+  test:
+    name: test-${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-26.04
+          - platform: linux-aarch64
+            runner: ubuntu-26.04-arm
+          - platform: macos-aarch64
+            runner: macos-15
+          - platform: windows-x86_64
+            runner: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        with:
+          tool: cargo-nextest@0.9.143
+      - name: Test all features
+        run: cargo nextest run --locked --all-features --no-fail-fast
+      - name: Test default features
+        run: cargo nextest run --locked --no-fail-fast
+
+  # What an Android app builds the crate with: no features. AWS-LC is C, so
+  # even a check needs the NDK's compiler; the runner image has the NDK.
+  android:
+    name: android-${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-linux-android, x86_64-linux-android]
+    env:
+      TARGET: ${{ matrix.target }}
+      ANDROID_API: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+      - name: Point the C build at the NDK
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$tools/$TARGET$ANDROID_API-clang" --version
+          "$tools/llvm-ar" --version
+          {
+            echo "CC_${TARGET//-/_}=$tools/$TARGET$ANDROID_API-clang"
+            echo "AR_${TARGET//-/_}=$tools/llvm-ar"
+          } >> "$GITHUB_ENV"
+      - run: cargo check --locked --target "$TARGET"
+
+  # .config/nextest.toml says which tests Miri leaves out and why. Each lane
+  # runs on its own architecture, as AWS-LC's build script compiles C for the
+  # target even though Miri never calls it. The clock is the real one, as
+  # Miri's own runs a test's time limit down with every step it interprets.
+  miri:
+    name: miri-${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x86_64
+            runner: ubuntu-26.04
+            target: x86_64-unknown-linux-gnu
+          - platform: aarch64
+            runner: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-gnu
+    env:
+      TARGET: ${{ matrix.target }}
+      MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+          components: miri, rust-src
+      - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        with:
+          tool: cargo-nextest@0.9.143
+      - name: Set up Miri
+        run: cargo "+$NIGHTLY_TOOLCHAIN" miri setup --target "$TARGET"
+      - name: Miri
+        run: cargo "+$NIGHTLY_TOOLCHAIN" miri nextest run --locked --all-features --target "$TARGET" --no-fail-fast -j "$(nproc)"
+
+  # The programs that measure the crate against a server. Built as they are
+  # used, and not run.
+  bench-build:
+    name: bench-build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - run: cargo build --locked --release --example wire_bench --example wire_probe
+
+  # testing/samba/variants.sh is the one list of servers.
+  samba-variants:
+    name: samba-variants
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      variants: ${{ steps.list.outputs.variants }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: list
+        env:
+          SMB_SHARE_PASS_DIR: ${{ runner.temp }}/smb-share
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2016
+          variants="$(sh -euc '. "$0"; echo "$wanted"' testing/samba/variants.sh all |
+            python3 -c 'import json, sys; print(json.dumps(sys.stdin.read().split()))')"
+          test "$variants" != '[]'
+          echo "variants=$variants" >> "$GITHUB_OUTPUT"
+
+  samba:
+    name: samba-${{ matrix.variant }}
+    needs: samba-variants
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(needs.samba-variants.outputs.variants) }}
+    env:
+      VARIANT: ${{ matrix.variant }}
+      # The runner image has Podman too.
+      CONTAINER_ENGINE: docker
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Name the folder for passwords and logs
+        run: echo "SMB_SHARE_PASS_DIR=$RUNNER_TEMP/smb-share" >> "$GITHUB_ENV"
+      - name: Build the tests
+        run: cargo test --locked --test wire --no-run
+      - name: Start the server
+        run: testing/samba/up.sh "$VARIANT"
+      - name: Test
+        run: testing/samba/test.sh "$VARIANT"
+      - name: Show what the tests and the server printed
+        if: failure()
+        run: |
+          docker logs "weaver-smb-$VARIANT" > "$SMB_SHARE_PASS_DIR/$VARIANT.server.log" 2>&1 || true
+          tail -n 200 "$SMB_SHARE_PASS_DIR"/*.log
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: samba-${{ matrix.variant }}
+          # Never the folder: the server's password is in it.
+          path: ${{ runner.temp }}/smb-share/*.log
+          if-no-files-found: ignore
+      - name: Remove the server
+        if: always()
+        run: testing/samba/down.sh "$VARIANT"
+
+  ci-complete:
+    name: ci-complete
+    if: always()
+    needs: [hygiene, fmt, clippy, docs, test, android, miri, bench-build, samba-variants, samba]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      # Every required lane must have succeeded: a skipped lane is as much a
+      # gap as a failed one.
+      - name: Require every lane to have succeeded
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: python3 -c 'import json, os; assert all(job["result"] == "success" for job in json.loads(os.environ["RESULTS"]).values()), os.environ["RESULTS"]'

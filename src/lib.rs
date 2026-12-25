@@ -14,6 +14,7 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod copy;
 mod dial;
 pub mod discovery;
 mod engine;
@@ -26,17 +27,19 @@ mod target;
 mod upload;
 mod work;
 
-pub use dial::{DialRefused, ShareDial, Stream};
+pub use copy::{CopyAbort, CopyProgress, ServerCopy};
+pub use dial::{DialRefused, Halves, ShareDial, Stream};
+pub use engine::ahead::ReadAhead;
 #[cfg(feature = "test-support")]
 pub use engine::memory::MemoryShare;
 pub use engine::{
-    Capabilities, Dialect, Entry, EntryKind, FileFacts, FileIdentity, Protection, SignIn, Space,
-    SparseFiles,
+    Capabilities, Dialect, Entry, EntryKind, FileFacts, FileIdentity, Protection, ProtectionCause,
+    SignIn, Space, SparseFiles,
 };
 pub use error::{Command, ResumeRefusal, ShareError, VerifyFailure};
 pub use path::{NamePolicy, NameRefused, ShareName, SharePath};
 pub use place::{Placement, Prefer};
-pub use share::{ConnectOptions, Listing, ReadHandle, Share};
+pub use share::{ConnectOptions, Listing, ReadHandle, Share, SlowSigning};
 pub use target::{Credentials, ShareTarget};
 pub use upload::{Checkpoint, Delivered, Upload, UploadOptions, Verify};
 pub use work::{WorkHandle, WorkOpen};

@@ -8,8 +8,8 @@ set -eu
 
 for each in $wanted; do
   variant "$each"
-  "$engine" rm -f --ignore "$container" > /dev/null
-  if "$engine" image exists "$image" &&
+  if container_exists; then "$engine" rm -f "$container" > /dev/null; fi
+  if image_exists &&
     [ -z "$("$engine" ps -a -q --filter "ancestor=$image")" ]; then
     "$engine" rmi "$image" > /dev/null
   fi

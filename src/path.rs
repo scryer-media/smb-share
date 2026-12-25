@@ -41,6 +41,9 @@ pub enum NameRefused {
     ReservedDeviceName,
     #[error("the name is longer than 255 UTF-16 units")]
     TooLong,
+    /// The path to the name, as the server is sent it.
+    #[error("the path is longer than 32767 UTF-16 units")]
+    PathTooLong,
     #[error("the replacement character is not allowed in a name")]
     ReplacementForbidden,
 }

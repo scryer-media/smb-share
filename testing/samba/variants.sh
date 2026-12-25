@@ -4,6 +4,7 @@
 #   port        the port on 127.0.0.1
 #   dialect     what is negotiated: 2.1, 3.0, 3.0.2 or 3.1.1
 #   encryption  off, offered (when the client asks) or always (whether it asks or not)
+#   signing     fast when this Samba has AES-GMAC for a client that speaks 3.1.1, or slow
 #   guests      yes when there is a share for guests
 #   anonymous   what a client gets that signs in as nobody: let-in, no-share (a session, and no
 #               share for it), no-session, or encrypted (answers it has no key to read)
@@ -34,11 +35,23 @@ variant() {
     3.12) file_ids=own ;;
     *) file_ids=inode ;;
   esac
+  case "$alpine" in
+    3.19) signing=fast ;;
+    *) signing=slow ;;
+  esac
   name=$1
   container=weaver-smb-$1
   image=weaver-smb-samba:alpine-$alpine
   pass_file=$pass_dir/$1.pass
 }
+
+# Docker has no `exists`, so both engines are asked in a way that they share. An engine that does
+# not answer ends the script: it says nothing about the container.
+container_exists() {
+  found=$("$engine" ps -a -q --filter "name=^$container\$") || exit 1
+  [ -n "$found" ]
+}
+image_exists() { "$engine" image inspect "$image" > /dev/null 2>&1; }
 
 in_container() { "$engine" exec -i "$container" "$@"; }
 
@@ -54,7 +67,12 @@ put_read_only_file() {
   fi
 }
 
-engine=${CONTAINER_ENGINE:-podman}
+# CONTAINER_ENGINE names the engine: podman, or docker. Unset, it is Podman where that is installed.
+engine=${CONTAINER_ENGINE:-}
+if [ -z "$engine" ]; then
+  engine=podman
+  command -v podman > /dev/null || ! command -v docker > /dev/null || engine=docker
+fi
 here=$(cd "$(dirname "$0")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
 mkdir -p "${SMB_SHARE_PASS_DIR:?set it to a folder outside the repository, for the password files}"

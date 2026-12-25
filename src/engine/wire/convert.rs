@@ -2,9 +2,10 @@
 
 use smb2::types::Command as WireCommand;
 use smb2::types::status::NtStatus;
-use smb2::{Error, ResumeRefusal as WireRefusal};
+use smb2::{Error, RequestField, ResumeRefusal as WireRefusal};
 
 use crate::error::{Command, ResumeRefusal, ShareError};
+use crate::path::NameRefused;
 
 /// STATUS_QUOTA_EXCEEDED
 const QUOTA_EXCEEDED: NtStatus = NtStatus(0xC000_0044);
@@ -12,6 +13,8 @@ const QUOTA_EXCEEDED: NtStatus = NtStatus(0xC000_0044);
 const DISK_QUOTA_EXCEEDED: NtStatus = NtStatus(0xC000_0802);
 /// STATUS_NOT_SAME_DEVICE
 const NOT_SAME_DEVICE: NtStatus = NtStatus(0xC000_00D4);
+/// STATUS_INVALID_VIEW_SIZE
+const INVALID_VIEW_SIZE: NtStatus = NtStatus(0xC000_001F);
 
 pub(super) fn error(error: Error) -> ShareError {
     match error {
@@ -22,6 +25,8 @@ pub(super) fn error(error: Error) -> ShareError {
         Error::EncryptionUnavailable { .. } | Error::EncryptionRequired => {
             ShareError::EncryptionUnavailable
         }
+        // Whether a signature is missing or wrong, or a reply came in the
+        // clear when it had to be encrypted: none of its bytes can be trusted.
         Error::SignatureInvalid { .. } | Error::NegotiateValidationFailed { .. } => {
             ShareError::Tampered
         }
@@ -60,6 +65,20 @@ pub(super) fn error(error: Error) -> ShareError {
         // This server does not serve the share.
         Error::ShareRedirected { .. } => ShareError::ShareNotFound,
 
+        Error::ShortWrite { sent, wrote } => ShareError::ShortWrite { sent, wrote },
+        // The first failure was told already, or went to a call that was
+        // dropped.
+        Error::WriterFailed => ShareError::UploadInterrupted,
+        Error::FieldTooLong { field, len, max } => too_long(field, len, max),
+        Error::FileTooLargeForMemory { size } => ShareError::TooLarge {
+            size,
+            // The library does not say how much there was room for: less than
+            // the file, and never more than one buffer can hold.
+            cap: size
+                .saturating_sub(1)
+                .min(u64::try_from(isize::MAX).unwrap_or(u64::MAX)),
+        },
+
         Error::InvalidData { .. } => ShareError::Malformed,
 
         // From calls this crate never makes.
@@ -72,14 +91,36 @@ pub(super) fn error(error: Error) -> ShareError {
         | Error::NamedStreamsUnsupported { .. }
         | Error::StreamDeleteIgnored { .. } => ShareError::Malformed,
 
-        // The library may add errors. One this crate does not know is a reply
-        // it cannot make sense of.
+        // Every error the library has today is named above. It may add some,
+        // and one this crate does not know is a reply it cannot make sense of.
         _ => ShareError::Malformed,
     }
 }
 
 fn refused(reason: ResumeRefusal) -> ShareError {
     ShareError::ResumeRefused(reason)
+}
+
+fn too_long(field: RequestField, len: usize, max: usize) -> ShareError {
+    let count = |bytes: usize| u64::try_from(bytes).unwrap_or(u64::MAX);
+    match field {
+        // Sent as a path from the share's root.
+        RequestField::FileName => ShareError::NameInvalid(NameRefused::PathTooLong),
+        RequestField::SearchPattern
+        | RequestField::SharePath
+        | RequestField::ServerName
+        | RequestField::LockCount
+        | RequestField::SecurityToken
+        | RequestField::ReadChannelInfo => ShareError::FieldTooLong {
+            len: count(len),
+            max: count(max),
+        },
+        // The library may add fields. None is a file's name.
+        _ => ShareError::FieldTooLong {
+            len: count(len),
+            max: count(max),
+        },
+    }
 }
 
 /// What a server status means for the request it answered.
@@ -181,6 +222,18 @@ pub(super) fn copy_error(error: Error) -> ShareError {
     }
 }
 
+/// What a failed part of a server copy means. Only parts the source had when
+/// it was opened are asked for, so one past its end says that it was cut.
+pub(super) fn chunk_error(error: Error) -> ShareError {
+    match error {
+        Error::Protocol {
+            status: NtStatus::END_OF_FILE | INVALID_VIEW_SIZE,
+            command: _,
+        } => ShareError::SourceChanged,
+        other => copy_error(other),
+    }
+}
+
 fn command(command: WireCommand) -> Command {
     match command {
         WireCommand::Negotiate => Command::Negotiate,
@@ -207,6 +260,11 @@ fn command(command: WireCommand) -> Command {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use smb2::SignatureFailure;
+    use smb2::types::MessageId;
+
     use super::*;
 
     #[test]
@@ -324,6 +382,24 @@ mod tests {
     }
 
     #[test]
+    fn a_part_past_the_end_means_the_source_changed() {
+        let answered = |number| Error::Protocol {
+            status: NtStatus(number),
+            command: WireCommand::Ioctl,
+        };
+        for number in [0xC000_0011, 0xC000_001F] {
+            assert_eq!(chunk_error(answered(number)), ShareError::SourceChanged);
+        }
+        for (number, meaning) in [
+            (0xC000_00BB, ShareError::CopyUnsupported),
+            (0xC000_007F, ShareError::NoRoom),
+            (0xC000_0022, ShareError::AccessDenied),
+        ] {
+            assert_eq!(chunk_error(answered(number)), meaning);
+        }
+    }
+
+    #[test]
     fn a_copy_refused_as_a_request_means_no_server_copy() {
         for number in [0xC000_00BB, 0xC000_0010, 0xC000_0002] {
             let answered = Error::Protocol {
@@ -344,7 +420,36 @@ mod tests {
         let table = [
             (Error::Disconnected, ShareError::ConnectionLost),
             (Error::SessionExpired, ShareError::ConnectionLost),
+            (
+                Error::SendFailed {
+                    command: WireCommand::Write,
+                    source: std::io::Error::other(""),
+                },
+                ShareError::ConnectionLost,
+            ),
             (Error::Timeout, ShareError::ServerUnresponsive),
+            (
+                Error::SendTimeout {
+                    command: WireCommand::Write,
+                    bytes: 1,
+                    waited: Duration::ZERO,
+                },
+                ShareError::ServerUnresponsive,
+            ),
+            (
+                Error::CreditStarvation {
+                    needed: 1,
+                    available: 0,
+                    waited: Duration::ZERO,
+                },
+                ShareError::ServerUnresponsive,
+            ),
+            (
+                Error::ServerUnresponsive {
+                    silent_for: Duration::ZERO,
+                },
+                ShareError::ServerUnresponsive,
+            ),
             (
                 Error::Auth {
                     message: String::new(),
@@ -367,6 +472,22 @@ mod tests {
             ),
             (Error::invalid_data(""), ShareError::Malformed),
             (
+                Error::ShortWrite { sent: 9, wrote: 4 },
+                ShareError::ShortWrite { sent: 9, wrote: 4 },
+            ),
+            (Error::WriterFailed, ShareError::UploadInterrupted),
+            (
+                Error::FileTooLargeForMemory { size: 100 },
+                ShareError::TooLarge { size: 100, cap: 99 },
+            ),
+            (
+                Error::FileTooLargeForMemory { size: u64::MAX },
+                ShareError::TooLarge {
+                    size: u64::MAX,
+                    cap: isize::MAX as u64,
+                },
+            ),
+            (
                 Error::DfsReferralRequired {
                     path: String::new(),
                 },
@@ -384,6 +505,52 @@ mod tests {
         ];
         for (from, meaning) in table {
             assert_eq!(error(from), meaning);
+        }
+    }
+
+    #[test]
+    fn a_reply_that_was_not_protected_as_it_had_to_be_is_tampered() {
+        for reason in [
+            SignatureFailure::Missing,
+            SignatureFailure::Mismatch,
+            SignatureFailure::NotEncrypted,
+        ] {
+            let answered = Error::SignatureInvalid {
+                command: WireCommand::Read,
+                message_id: MessageId(7),
+                reason,
+            };
+            assert_eq!(error(answered), ShareError::Tampered, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn what_does_not_fit_a_request_says_whether_it_is_the_name() {
+        let answered = |field| Error::FieldTooLong {
+            field,
+            len: 70_000,
+            max: 65_535,
+        };
+        assert_eq!(
+            error(answered(RequestField::FileName)),
+            ShareError::NameInvalid(NameRefused::PathTooLong)
+        );
+        for field in [
+            RequestField::SearchPattern,
+            RequestField::SharePath,
+            RequestField::ServerName,
+            RequestField::LockCount,
+            RequestField::SecurityToken,
+            RequestField::ReadChannelInfo,
+        ] {
+            assert_eq!(
+                error(answered(field)),
+                ShareError::FieldTooLong {
+                    len: 70_000,
+                    max: 65_535
+                },
+                "{field:?}"
+            );
         }
     }
 

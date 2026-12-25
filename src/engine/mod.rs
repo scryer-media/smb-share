@@ -4,10 +4,13 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 
+use self::ahead::ReadAhead;
+use crate::copy::CopyAbort;
 use crate::error::ShareError;
 use crate::path::{ShareName, SharePath};
 use crate::work::WorkOpen;
 
+pub(crate) mod ahead;
 #[cfg(feature = "test-support")]
 pub(crate) mod memory;
 pub(crate) mod wire;
@@ -18,6 +21,7 @@ pub struct Capabilities {
     pub dialect: Dialect,
     pub encrypted: bool,
     pub protection: Protection,
+    pub protection_cause: ProtectionCause,
     pub sign_in: SignIn,
     /// The most bytes one write request carries.
     pub max_write: u32,
@@ -38,6 +42,27 @@ pub enum Protection {
     /// session has no key to sign or encrypt with, whatever the server
     /// requires of others.
     Unprotected,
+}
+
+/// Why the connection has the [`Protection`] it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProtectionCause {
+    /// Encrypted, because the caller insists on it.
+    CallerRequired,
+    /// Encrypted, because the server asks for it, for the session or for the
+    /// share.
+    ServerRequired,
+    /// Encrypted, because the server has no fast signing and
+    /// [`SlowSigning::EncryptInstead`](crate::SlowSigning::EncryptInstead)
+    /// was set.
+    SlowSigning,
+    /// Signed. The server offered encryption, which was asked for in place of
+    /// slow signing, and then answered no encrypted request.
+    EncryptionRefused,
+    /// Signed, with nothing that asked for more.
+    NothingMoreAsked,
+    /// Unprotected, because the session has no key.
+    NoKey,
 }
 
 /// Who the server took the user for.
@@ -164,6 +189,13 @@ pub(crate) trait Engine: Send + Sync {
     /// The bytes copied. Never overwrites `to`.
     /// `IsALink` when either name is a link's.
     async fn server_copy(&self, from: &SharePath, to: &SharePath) -> Result<u64, ShareError>;
+    /// The same, a part at a time. `CopyUnsupported` before anything is
+    /// created, when the server says so.
+    async fn start_copy(
+        &self,
+        from: &SharePath,
+        to: &SharePath,
+    ) -> Result<Box<dyn EngineCopy>, ShareError>;
     async fn set_modified(&self, path: &SharePath, at: SystemTime) -> Result<(), ShareError>;
     async fn set_read_only(&self, path: &SharePath, read_only: bool) -> Result<(), ShareError>;
     /// This and every other way to open a file answers `IsALink` for a link,
@@ -185,22 +217,72 @@ pub(crate) trait Engine: Send + Sync {
         mode: WorkOpen,
     ) -> Result<Box<dyn EngineWork>, ShareError>;
     /// Ends the session. Every later call is `ConnectionLost`.
+    /// The whole file, or `TooLarge` when it is over `cap` bytes.
+    async fn read_small(&self, path: &SharePath, cap: u32) -> Result<Vec<u8>, ShareError> {
+        read_by_steps(self, path, cap).await
+    }
+    /// Writes a new file and flushes it. After a failure that is not the
+    /// name's, the file is removed as far as the connection still allows it.
+    async fn write_small(&self, path: &SharePath, bytes: &[u8]) -> Result<(), ShareError> {
+        write_by_steps(self, path, bytes).await
+    }
     async fn close(&self);
+}
+
+pub(crate) async fn read_by_steps<E: Engine + ?Sized>(
+    engine: &E,
+    path: &SharePath,
+    cap: u32,
+) -> Result<Vec<u8>, ShareError> {
+    let mut file = engine.open_read(path).await?;
+    let size = file.size();
+    match u32::try_from(size) {
+        Ok(len) if len <= cap => file.read_at(0, len).await,
+        Ok(_) | Err(_) => Err(ShareError::TooLarge {
+            size,
+            cap: u64::from(cap),
+        }),
+    }
+}
+
+pub(crate) async fn write_by_steps<E: Engine + ?Sized>(
+    engine: &E,
+    path: &SharePath,
+    bytes: &[u8],
+) -> Result<(), ShareError> {
+    let mut file = engine.create_exclusive(path).await?;
+    let written = match file.write(bytes).await {
+        Ok(()) => file.finish().await.map(|_| ()),
+        Err(error) => {
+            file.abort().await;
+            Err(error)
+        }
+    };
+    if written.is_err() {
+        // The write's own failure is the answer, whatever this one says.
+        let _ = engine.remove_file(path).await;
+    }
+    written
 }
 
 #[async_trait]
 pub(crate) trait EngineRead: Send {
     /// The file's length when it was opened.
     fn size(&self) -> u64;
+    /// How far to read ahead from now on. The default until this is called.
+    fn set_ahead(&mut self, ahead: ReadAhead);
     /// Up to `len` bytes from `offset`; fewer only at the end of the file.
     async fn read_at(&mut self, offset: u64, len: u32) -> Result<Vec<u8>, ShareError>;
+    /// Bytes read after this are asked for after it.
     async fn facts(&mut self) -> Result<FileFacts, ShareError>;
     async fn close(self: Box<Self>);
 }
 
 #[async_trait]
 pub(crate) trait EngineWrite: Send {
-    /// Takes the whole chunk, in order after the one before.
+    /// Takes the whole chunk, in order after the one before. Once a call of
+    /// this trait failed or was dropped, only `confirmed` and `abort` are
+    /// called.
     async fn write(&mut self, chunk: &[u8]) -> Result<(), ShareError>;
     /// Waits for every write's answer, then flushes the file on the server.
     /// Returns the offset now durable, and the file's identity.
@@ -214,12 +296,32 @@ pub(crate) trait EngineWrite: Send {
     async fn abort(self: Box<Self>);
 }
 
+/// A copy between two open files. Dropping it before it is finished or aborted
+/// removes the new file through its own handle, without waiting.
+#[async_trait]
+pub(crate) trait EngineCopy: Send + Sync {
+    /// The source's length when it was opened.
+    fn len(&self) -> u64;
+    /// The bytes copied, as far as the server has answered.
+    fn copied(&self) -> u64;
+    /// Copies up to `most` bytes, which is never 0, and at least one unless
+    /// all are copied.
+    async fn step(&mut self, most: u32) -> Result<(), ShareError>;
+    /// Keeps the new file only when it is whole. Returns its length.
+    async fn finish(self: Box<Self>) -> Result<u64, ShareError>;
+    async fn abort(self: Box<Self>) -> CopyAbort;
+}
+
 /// A file open for reading and writing at any position. Calls may overlap.
 /// Dropping it closes the file once every request it sent is answered.
 #[async_trait]
 pub(crate) trait EngineWork: Send + Sync {
     /// Takes every byte or fails. The range ends at or below `i64::MAX`.
     async fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), ShareError>;
+    /// The same, for an engine that can do without a copy of its own.
+    async fn write_vec_at(&self, offset: u64, bytes: Vec<u8>) -> Result<(), ShareError> {
+        self.write_at(offset, &bytes).await
+    }
     /// The bytes read; fewer than asked for only at the end of the file. The
     /// range ends at or below `i64::MAX`.
     async fn read_at(&self, offset: u64, into: &mut [u8]) -> Result<usize, ShareError>;
@@ -234,5 +336,8 @@ pub(crate) trait EngineWork: Send + Sync {
     /// that long. `len` is at most `i64::MAX`.
     async fn reserve(&self, len: u64) -> Result<(), ShareError>;
     async fn flush(&self) -> Result<(), ShareError>;
+    /// Waits until every request of the calls started before this one is
+    /// answered, those of dropped calls too.
+    async fn settle(&self);
     async fn close(self: Box<Self>) -> Result<(), ShareError>;
 }

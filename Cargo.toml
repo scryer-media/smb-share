@@ -1,6 +1,6 @@
 [package]
 name = "smb-share"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
@@ -14,8 +14,10 @@ test-support = []
 [dependencies]
 async-trait = "0.1"
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+# CRC-64/NVME, for the crate's own checks of file content.
+crc-turbo = { version = "2.0", default-features = false, features = ["std"] }
 # A fork of smb2 that has the `aws-lc-rs` feature, pinned by commit. A published smb2 release replaces it once one has the feature.
-smb2 = { git = "https://github.com/scryer-media/smb2.git", rev = "bd12a6ec4eb3d50b820e3cfd93936dfd002216d8", version = "=0.44.0", default-features = false, features = ["tokio", "aws-lc-rs"] }
+smb2 = { git = "https://github.com/scryer-media/smb2.git", rev = "318674631783ddab05e72dc6de5afa534e9fe1ec", version = "=0.45.2", default-features = false, features = ["tokio", "aws-lc-rs"] }
 thiserror = "2"
 tokio = { version = "1", features = ["sync", "io-util", "rt", "time"] }
 

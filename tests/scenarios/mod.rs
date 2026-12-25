@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use smb_share::{
-    Checkpoint, Entry, EntryKind, NamePolicy, NameRefused, Placement, Prefer, ResumeRefusal, Share,
-    ShareError, ShareName, SharePath, SparseFiles, UploadOptions, Verify, WorkHandle, WorkOpen,
+    Checkpoint, CopyAbort, Entry, EntryKind, NamePolicy, NameRefused, Placement, Prefer,
+    ResumeRefusal, Share, ShareError, ShareName, SharePath, SparseFiles, UploadOptions, Verify,
+    WorkHandle, WorkOpen,
 };
 use tokio::task::JoinSet;
 
@@ -307,6 +308,7 @@ pub async fn a_resume_is_refused_when_the_file_is_not_the_one(share: &Share, dir
 
     let further = Checkpoint {
         offset: 1001,
+        digest: checkpoint.digest,
         identity: checkpoint.identity,
         temp: checkpoint.temp.clone(),
     };
@@ -333,6 +335,69 @@ pub async fn a_resume_is_refused_when_the_file_is_not_the_one(share: &Share, dir
         Some(ShareError::ResumeRefused(ResumeRefusal::Replaced))
     );
     assert_eq!(read_all(share, &temp).await, bytes);
+}
+
+/// A partial file of the right name, identity and length is not enough.
+pub async fn an_upload_is_resumed_only_over_the_bytes_it_wrote(share: &Share, dir: &SharePath) {
+    let dest = at(dir, "file");
+    let bytes = pattern(300_000, 5);
+    let (upload, checkpoint) =
+        upload_to_checkpoint(share, &dest, PLAIN, &bytes[..200_000], 200_000).await;
+    drop(upload);
+    let temp = at(dir, checkpoint.temp.as_str());
+    released(share, &temp).await;
+    let written = &bytes[..200_000];
+    let differs = ShareError::ResumeRefused(ResumeRefusal::ContentDiffers);
+
+    let mut hole = written.to_vec();
+    hole[70_000..90_000].fill(0);
+    let (mut first, mut last) = (written.to_vec(), written.to_vec());
+    first[0] ^= 1;
+    last[199_999] ^= 0x80;
+    let mut swapped = written.to_vec();
+    swapped[..100_000].rotate_left(50_000);
+    let short = ShareError::ResumeRefused(ResumeRefusal::Truncated { length: 199_999 });
+    for (held, refusal) in [
+        (hole.as_slice(), &differs),
+        (first.as_slice(), &differs),
+        (last.as_slice(), &differs),
+        (swapped.as_slice(), &differs),
+        (&written[..199_999], &short),
+    ] {
+        overwrite(share, &temp, held).await;
+        for options in [PLAIN, READ_BACK] {
+            assert_eq!(
+                share.resume_upload(&dest, &checkpoint, options).await.err(),
+                Some(refusal.clone())
+            );
+        }
+        assert!(read_all(share, &temp).await == held, "the partial changed");
+        assert_eq!(names(share, dir).await, [checkpoint.temp.as_str()]);
+    }
+
+    // Saved before there was a digest: all else is right, and nothing says so.
+    overwrite(share, &temp, written).await;
+    let old = Checkpoint {
+        digest: None,
+        ..checkpoint.clone()
+    };
+    let old = Checkpoint::from_bytes(&old.to_bytes()).expect("still readable");
+    assert_eq!(
+        share.resume_upload(&dest, &old, PLAIN).await.err(),
+        Some(ShareError::ResumeRefused(ResumeRefusal::Unverifiable))
+    );
+    assert!(read_all(share, &temp).await == written);
+
+    resume_and_finish(share, &dest, &checkpoint, READ_BACK, &bytes).await;
+    assert_eq!(names(share, dir).await, ["file"]);
+}
+
+/// Gives the file that is there other bytes, and leaves it the same file.
+async fn overwrite(share: &Share, file: &SharePath, bytes: &[u8]) {
+    let open = work(share, file, WorkOpen::Existing).await;
+    open.set_len(bytes.len() as u64).await.expect("length");
+    open.write_at(0, bytes).await.expect("write");
+    open.close().await.expect("close");
 }
 
 pub async fn abort_removes_the_temporary_file(share: &Share, dir: &SharePath) {
@@ -495,6 +560,143 @@ pub async fn server_copy_makes_another_file(share: &Share, dir: &SharePath) {
         Err(ShareError::NotFound)
     );
     assert_eq!(names(share, dir).await, ["from", "taken", "to"]);
+}
+
+/// Waits until nothing has the name.
+pub async fn gone(share: &Share, file: &SharePath) {
+    loop {
+        match share.stat(file).await {
+            Err(ShareError::NotFound) => return,
+            Ok(_) | Err(ShareError::InUse) => tokio::task::yield_now().await,
+            Err(error) => panic!("cannot ask about {file}: {error}"),
+        }
+    }
+}
+
+pub async fn a_copy_is_made_in_steps(share: &Share, dir: &SharePath) {
+    let (from, to) = (at(dir, "from"), at(dir, "to"));
+    let bytes = pattern(2_500_000, 6);
+    let mut upload = share.upload(&from, PLAIN).await.expect("start");
+    upload.write(&bytes).await.expect("write");
+    upload.finish().await.expect("finish");
+
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    assert_eq!((copy.len(), copy.copied()), (2_500_000, 0));
+    assert_eq!(share.stat(&to).await.expect("stat").size, 0);
+    copy.set_step_bytes(1_000_000);
+    let mut before = 0;
+    loop {
+        let step = copy.step().await.expect("step");
+        assert!(step.copied > before && step.copied - before <= 1_000_000);
+        assert_eq!(step.complete, step.copied == 2_500_000);
+        before = step.copied;
+        if step.complete {
+            break;
+        }
+    }
+    assert_eq!(copy.finish().await, Ok(2_500_000));
+    assert_eq!(read_all(share, &to).await, bytes);
+    assert_eq!(names(share, dir).await, ["from", "to"]);
+}
+
+pub async fn an_empty_file_is_copied_without_a_step(share: &Share, dir: &SharePath) {
+    let (from, to) = (at(dir, "from"), at(dir, "to"));
+    share.write_small(&from, b"").await.expect("write");
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    assert!(copy.is_complete());
+    let step = copy.step().await.expect("step");
+    assert_eq!((step.copied, step.complete), (0, true));
+    assert_eq!(copy.finish().await, Ok(0));
+    assert_eq!(read_all(share, &to).await, b"");
+}
+
+pub async fn a_stepped_copy_never_takes_a_name(share: &Share, dir: &SharePath) {
+    let (from, taken) = (at(dir, "from"), at(dir, "taken"));
+    share.write_small(&from, b"new").await.expect("write");
+    share.write_small(&taken, b"old").await.expect("write");
+    share.create_dir(&at(dir, "folder")).await.expect("create");
+    for (from, to, expected) in [
+        (&from, &taken, ShareError::AlreadyExists),
+        (&from, &at(dir, "folder"), ShareError::AlreadyExists),
+        (&at(dir, "folder"), &at(dir, "x"), ShareError::IsADirectory),
+        (&at(dir, "none"), &at(dir, "x"), ShareError::NotFound),
+    ] {
+        let refused = share.start_server_copy(from, to).await.err();
+        assert_eq!(refused, Some(expected));
+    }
+    assert_eq!(read_all(share, &taken).await, b"old");
+    assert_eq!(names(share, dir).await, ["folder", "from", "taken"]);
+}
+
+/// The partial file is moved away, and another put under its name.
+pub async fn an_aborted_copy_removes_only_its_own_file(share: &Share, dir: &SharePath) {
+    let (from, to, moved) = (at(dir, "from"), at(dir, "to"), at(dir, "moved"));
+    share
+        .write_small(&from, b"0123456789")
+        .await
+        .expect("write");
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    copy.set_step_bytes(4);
+    copy.step().await.expect("step");
+    share.rename_no_replace(&to, &moved).await.expect("rename");
+    share.write_small(&to, b"another").await.expect("write");
+    assert_eq!(copy.abort().await, CopyAbort::Removed);
+    assert_eq!(names(share, dir).await, ["from", "to"]);
+    assert_eq!(read_all(share, &to).await, b"another");
+    assert_eq!(read_all(share, &from).await, b"0123456789");
+}
+
+pub async fn a_dropped_copy_leaves_nothing(share: &Share, dir: &SharePath) {
+    let (from, to) = (at(dir, "from"), at(dir, "to"));
+    share
+        .write_small(&from, b"0123456789")
+        .await
+        .expect("write");
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    copy.set_step_bytes(4);
+    copy.step().await.expect("step");
+    drop(copy);
+    gone(share, &to).await;
+    assert_eq!(names(share, dir).await, ["from"]);
+    assert_eq!(read_all(share, &from).await, b"0123456789");
+}
+
+pub async fn a_source_that_changes_length_is_noticed(share: &Share, dir: &SharePath) {
+    let (from, to) = (at(dir, "from"), at(dir, "to"));
+    share
+        .write_small(&from, b"0123456789")
+        .await
+        .expect("write");
+
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    copy.set_step_bytes(4);
+    copy.step().await.expect("step");
+    let source = work(share, &from, WorkOpen::Existing).await;
+    source.set_len(5).await.expect("cut");
+    assert_eq!(copy.step().await, Err(ShareError::SourceChanged));
+    assert_eq!(copy.copied(), 4);
+    assert_eq!(copy.abort().await, CopyAbort::Removed);
+
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    assert!(copy.step().await.expect("step").complete);
+    source.write_at(5, b"more").await.expect("write");
+    assert_eq!(copy.finish().await, Err(ShareError::SourceChanged));
+    source.close().await.expect("close");
+    assert_eq!(names(share, dir).await, ["from"]);
+}
+
+pub async fn a_copy_with_steps_left_is_not_finished(share: &Share, dir: &SharePath) {
+    let (from, to) = (at(dir, "from"), at(dir, "to"));
+    share
+        .write_small(&from, b"0123456789")
+        .await
+        .expect("write");
+    let mut copy = share.start_server_copy(&from, &to).await.expect("start");
+    copy.set_step_bytes(4);
+    copy.step().await.expect("step");
+    let refused = ShareError::CopyIncomplete { copied: 4, len: 10 };
+    assert_eq!(copy.finish().await, Err(refused));
+    assert_eq!(names(share, dir).await, ["from"]);
 }
 
 pub async fn place_does_what_was_preferred(share: &Share, dir: &SharePath) {
@@ -1313,6 +1515,7 @@ pub async fn every_call_says_the_connection_is_lost(share: &Share, dir: &SharePa
     let lost = ShareError::ConnectionLost;
     let checkpoint = Checkpoint {
         offset: 0,
+        digest: Some(0),
         identity: smb_share::FileIdentity { volume: 1, file: 1 },
         temp: name("temp"),
     };
@@ -1335,6 +1538,10 @@ pub async fn every_call_says_the_connection_is_lost(share: &Share, dir: &SharePa
     assert_eq!(share.rename_replace(&a, &b).await.err(), Some(lost.clone()));
     assert_eq!(share.hard_link(&a, &b).await.err(), Some(lost.clone()));
     assert_eq!(share.server_copy(&a, &b).await.err(), Some(lost.clone()));
+    assert_eq!(
+        share.start_server_copy(&a, &b).await.err(),
+        Some(lost.clone())
+    );
     for prefer in [Prefer::Link, Prefer::Rename, Prefer::Copy] {
         assert_eq!(share.place(&a, &b, prefer).await.err(), Some(lost.clone()));
     }

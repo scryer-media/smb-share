@@ -34,6 +34,15 @@ impl Credentials {
         }
     }
 
+    /// For signing in as a guest or with no name at all: neither has a password.
+    pub fn without_password(user: impl Into<String>) -> Self {
+        Self {
+            user: user.into(),
+            password: Secret(String::new()),
+            domain: String::new(),
+        }
+    }
+
     pub(crate) fn user(&self) -> &str {
         &self.user
     }

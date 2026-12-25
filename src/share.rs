@@ -5,7 +5,9 @@ use std::time::SystemTime;
 
 use tokio::sync::Mutex;
 
+use crate::copy::ServerCopy;
 use crate::dial::ShareDial;
+use crate::engine::ahead::ReadAhead;
 use crate::engine::{
     Capabilities, Engine, EngineRead, Entry, EntryKind, FileFacts, ListCursor, Space, wire,
 };
@@ -22,6 +24,9 @@ use crate::work::{WorkHandle, WorkOpen};
 pub struct ConnectOptions {
     /// Refuse a connection that is not encrypted.
     pub require_encryption: bool,
+    /// What to do about a server whose signing is slow. Without effect where
+    /// `require_encryption` is set.
+    pub slow_signing: SlowSigning,
     /// The largest message taken or sent, in bytes. Values outside 1 MiB to
     /// 16 MiB are brought to the nearer end.
     pub max_frame_bytes: u32,
@@ -31,9 +36,29 @@ impl Default for ConnectOptions {
     fn default() -> Self {
         Self {
             require_encryption: false,
+            slow_signing: SlowSigning::default(),
             max_frame_bytes: 16 * 1024 * 1024,
         }
     }
+}
+
+/// What to do when a server that speaks SMB 3.1.1 signs only with one of the
+/// slow algorithms, AES-CMAC or HMAC-SHA256, and offers encryption with AES-GCM.
+///
+/// Encrypting with AES-GCM takes the client much less work than signing with
+/// either, and protects more. It moves the same kind of work to the server.
+///
+/// No other connection is changed by this. A server with AES-GMAC signs fast.
+/// SMB 3.0 and 3.0.2 encrypt with AES-CCM, which is no faster than signing. A
+/// guest or anonymous session has no key for either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SlowSigning {
+    /// Encrypt the connection. When the server then answers no encrypted
+    /// request, connect again and sign.
+    #[default]
+    EncryptInstead,
+    /// Sign.
+    Sign,
 }
 
 /// One share over one connection.
@@ -43,7 +68,8 @@ impl Default for ConnectOptions {
 ///
 /// "cancel: safe" on a method means that dropping its future leaves the share
 /// correct for later calls. A request the server already has may still take
-/// effect.
+/// effect. An [`Upload`] is the exception to the first half: one of its calls
+/// that is dropped ends it.
 pub struct Share {
     engine: Arc<dyn Engine>,
 }
@@ -54,6 +80,10 @@ impl Share {
     }
 
     /// Dials, signs in and opens the share.
+    ///
+    /// Dials a second time only when a server offered the encryption that
+    /// [`SlowSigning::EncryptInstead`] asks for and then did not serve it. The
+    /// first connection is closed by then.
     ///
     /// cancel: safe. The connection is closed.
     pub async fn connect(
@@ -236,6 +266,27 @@ impl Share {
         self.engine.server_copy(from, to).await
     }
 
+    /// Starts a copy that the server makes and the caller drives, one bounded
+    /// [`step`](ServerCopy::step) at a time. Opens the source and creates
+    /// `to`, empty; copies nothing yet.
+    ///
+    /// `NotFound` when the source is missing. `AlreadyExists` when anything has
+    /// the name `to`, which the server decides as it creates the file, so
+    /// nothing is ever overwritten or cut. `IsALink` when either name is a
+    /// link's. `CopyUnsupported` when the server does not copy files, which it
+    /// is asked before `to` is created. A server that only says so to the first
+    /// step answers it there.
+    ///
+    /// cancel: safe. A file it created is removed as when a [`ServerCopy`] is
+    /// dropped.
+    pub async fn start_server_copy(
+        &self,
+        from: &SharePath,
+        to: &SharePath,
+    ) -> Result<ServerCopy, ShareError> {
+        Ok(ServerCopy::new(self.engine.start_copy(from, to).await?))
+    }
+
     /// Puts a file under a new name the preferred way. Never overwrites `to`.
     /// Only a link falls back, to a server copy, and only when the server has
     /// no hard links. A copy is refused for links as
@@ -274,7 +325,19 @@ impl Share {
     ///
     /// cancel: safe.
     pub async fn open_read(&self, path: &SharePath) -> Result<ReadHandle, ShareError> {
-        let file = self.engine.open_read(path).await?;
+        self.open_read_with(path, ReadAhead::default()).await
+    }
+
+    /// The same, and says how far the handle reads ahead of its caller.
+    ///
+    /// cancel: safe.
+    pub async fn open_read_with(
+        &self,
+        path: &SharePath,
+        ahead: ReadAhead,
+    ) -> Result<ReadHandle, ShareError> {
+        let mut file = self.engine.open_read(path).await?;
+        file.set_ahead(ahead);
         Ok(ReadHandle {
             size: file.size(),
             file: Mutex::new(file),
@@ -305,43 +368,25 @@ impl Share {
     ///
     /// cancel: safe.
     pub async fn read_small(&self, path: &SharePath, cap: u32) -> Result<Vec<u8>, ShareError> {
-        let mut file = self.engine.open_read(path).await?;
-        let size = file.size();
-        match u32::try_from(size) {
-            Ok(len) if len <= cap => file.read_at(0, len).await,
-            Ok(_) | Err(_) => Err(ShareError::TooLarge {
-                size,
-                cap: u64::from(cap),
-            }),
-        }
+        self.engine.read_small(path, cap).await
     }
 
     /// Writes a new file and flushes it on the server. `AlreadyExists` when
     /// anything has the name, and `IsALink` when that is a link. After any
     /// other failure the file is removed if the connection still allows it.
     ///
-    /// cancel: safe. Part of the file may stay.
+    /// cancel: safe. Part of the file may stay under its name, so a file whose
+    /// call was dropped has to be checked or removed.
     pub async fn write_small(&self, path: &SharePath, bytes: &[u8]) -> Result<(), ShareError> {
-        let mut file = self.engine.create_exclusive(path).await?;
-        let written = match file.write(bytes).await {
-            Ok(()) => file.finish().await.map(|_| ()),
-            Err(error) => {
-                file.abort().await;
-                Err(error)
-            }
-        };
-        if written.is_err() {
-            // The write's own failure is the answer, whatever this one says.
-            let _ = self.engine.remove_file(path).await;
-        }
-        written
+        self.engine.write_small(path, bytes).await
     }
 
     /// Writes a temporary file beside `path`, flushes it, and swaps it in with
     /// [`rename_replace`](Self::rename_replace). A reader sees the old file or
     /// the new one, never a mixture.
     ///
-    /// cancel: safe. The temporary file may stay.
+    /// cancel: safe. `path` has the old file or the whole new one. The
+    /// temporary file may stay.
     pub async fn write_small_replacing(
         &self,
         path: &SharePath,
@@ -380,14 +425,19 @@ impl Share {
     }
 
     /// Carries on an upload from a checkpoint, once the temporary file is
-    /// proven to be the one the checkpoint names. The next byte to write is
-    /// the one at `checkpoint.offset`. `IsALink` when a link has the temporary
-    /// file's name.
+    /// proven to be the one the checkpoint names and to hold the bytes that
+    /// were written. The next byte to write is the one at `checkpoint.offset`.
+    /// `IsALink` when a link has the temporary file's name.
     ///
-    /// With [`Verify::ReadBack`] this first reads the file up to that offset.
+    /// This first reads the file up to that offset, whatever
+    /// [`UploadOptions::verify`] says, and compares its CRC-64/NVME with
+    /// the checkpoint's. Nothing is changed on the share before they agree:
+    /// `ResumeRefused` with `ContentDiffers` when they do not, and with
+    /// `Unverifiable` when the checkpoint was saved before there was a digest.
+    /// The partial file stays where it is after either.
     /// `InUse` means the server still holds the lost connection's open file.
     ///
-    /// cancel: safe.
+    /// cancel: safe. The checkpoint can be resumed from again.
     pub async fn resume_upload(
         &self,
         dest: &SharePath,
@@ -428,6 +478,7 @@ impl Listing {
 /// One open file on the server. Others may rename or remove the file
 /// meanwhile, and the handle stays with it.
 pub struct ReadHandle {
+    /// Held for a whole call, which keeps overlapping ones in order.
     file: Mutex<Box<dyn EngineRead>>,
     size: u64,
 }
@@ -439,16 +490,33 @@ impl ReadHandle {
     }
 
     /// Up to `len` bytes from `offset`; fewer only at the end of the file. One
-    /// round trip unless `len` is over the server's largest read. Nothing is
-    /// read ahead. Overlapping calls take turns.
+    /// round trip unless `len` is over the server's largest read.
     ///
-    /// cancel: safe.
+    /// Calls that follow one another through the file are answered faster:
+    /// from the second on, the handle also asks for what comes next, as its
+    /// [`ReadAhead`] allows. A call may pass over a part of that and keeps the
+    /// rest, and one may step back inside the answer the last call ended in.
+    /// Any other lets go of it all and asks for its own bytes only, save that
+    /// calls no more than 16 KiB apart go on from each other. A failure to read
+    /// ahead is the answer of the call that reaches it, and the call after that
+    /// asks again.
+    ///
+    /// Bytes read ahead are as they were when they were asked for, so what is
+    /// written to the file meanwhile, by whomever, may not be in them. After
+    /// [`facts`](Self::facts), a failure, or a call before or past what was
+    /// asked for, none of those are left.
+    ///
+    /// Overlapping calls take turns, so they are in order when they were made
+    /// in order.
+    ///
+    /// cancel: safe. The same call made again finds the bytes that came
+    /// meanwhile, and none are passed over.
     pub async fn read_at(&self, offset: u64, len: u32) -> Result<Vec<u8>, ShareError> {
         self.file.lock().await.read_at(offset, len).await
     }
 
     /// What the server says about the file now, whatever its name is by now.
-    /// Takes its turn with the reads.
+    /// Takes its turn with the reads, and lets go of what was read ahead.
     ///
     /// One round trip. The first call that needs a file's identity on a
     /// connection takes one more, to ask which volume the share is.
@@ -459,7 +527,7 @@ impl ReadHandle {
     }
 
     /// Closes the file and waits for the server's answer. Dropping the handle
-    /// closes it without waiting.
+    /// closes it without waiting. Either way nothing goes on reading ahead.
     ///
     /// cancel: safe.
     pub async fn close(self) {

@@ -1,14 +1,18 @@
 //! Open files and listings on the server.
 
 use std::collections::VecDeque;
+use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use smb2::pack::FileTime;
-use smb2::{DirectoryEntry, DirectoryReader, FileAttributes, FileInfo, FileWriter};
+use smb2::{Bytes, DirectoryEntry, DirectoryReader, FileAttributes, FileInfo, FileWriter};
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::WireEngine;
 use super::work::{OpenFile, finished, fundable};
+use crate::engine::ahead::{Ranges, ReadAhead, Window};
 use crate::engine::{
     EngineRead, EngineWrite, Entry, EntryKind, FileFacts, FileIdentity, ListSource,
 };
@@ -19,58 +23,74 @@ use crate::path::{NamePolicy, NameRefused, ShareName};
 const UNIX_EPOCH_STEPS: u64 = 116_444_736_000_000_000;
 const STEPS_PER_SECOND: u64 = 10_000_000;
 
-pub(super) struct WireRead {
-    pub(super) file: OpenFile,
-    /// The file's length when it was opened.
-    pub(super) size: u64,
+/// The file of a reader. Each of its requests holds one of these, so the file
+/// is closed after the last of them.
+struct Opened(Arc<OpenFile>);
+
+impl Ranges for Opened {
+    type Room = OwnedSemaphorePermit;
+    type Bytes = Bytes;
+
+    fn alive(&self) -> Result<(), ShareError> {
+        self.0.engine.alive()
+    }
+
+    fn largest(&self) -> u32 {
+        let engine = &self.0.engine;
+        fundable(engine.capabilities.max_read, engine.conn.credit_ceiling())
+    }
+
+    fn room(&self, len: u32) -> Option<OwnedSemaphorePermit> {
+        self.0.engine.room_now(len)
+    }
+
+    fn read(
+        &self,
+        offset: u64,
+        len: u32,
+    ) -> impl Future<Output = Result<Bytes, ShareError>> + Send + 'static {
+        let file = Arc::clone(&self.0);
+        async move { file.read(offset, len).await }
+    }
+}
+
+pub(super) struct WireRead(Window<Opened>);
+
+impl WireRead {
+    /// `size` is the file's length when it was opened.
+    pub(super) fn new(file: OpenFile, size: u64) -> Self {
+        Self(Window::new(Opened(Arc::new(file)), size))
+    }
 }
 
 #[async_trait]
 impl EngineRead for WireRead {
     fn size(&self) -> u64 {
-        self.size
+        self.0.size()
+    }
+
+    fn set_ahead(&mut self, ahead: ReadAhead) {
+        self.0.set_ahead(ahead);
     }
 
     async fn read_at(&mut self, offset: u64, len: u32) -> Result<Vec<u8>, ShareError> {
-        let engine = &self.file.engine;
-        engine.alive()?;
-        // Asking no further than the end saves the question that would only
-        // find it.
-        let left = u32::try_from(self.size.saturating_sub(offset)).unwrap_or(u32::MAX);
-        let len = len.min(left);
-        let step = fundable(engine.capabilities.max_read, engine.conn.credit_ceiling());
-        let mut bytes = Vec::new();
-        loop {
-            let have = len_of(&bytes);
-            let asked = len.saturating_sub(have).min(step);
-            if asked == 0 {
-                return Ok(bytes);
-            }
-            let piece = self
-                .file
-                .read(offset.saturating_add(u64::from(have)), asked)
-                .await?;
-            let ended = len_of(&piece) < asked;
-            if bytes.is_empty() {
-                bytes = piece;
-            } else {
-                bytes.extend_from_slice(&piece);
-            }
-            // The file was cut since it was opened.
-            if ended {
-                return Ok(bytes);
-            }
-        }
+        self.0.read_at(offset, len).await
     }
 
     async fn facts(&mut self) -> Result<FileFacts, ShareError> {
-        self.file.engine.alive()?;
-        self.file.facts().await
+        self.0.forget();
+        let file = &self.0.source().0;
+        file.engine.alive()?;
+        file.facts().await
     }
 
     async fn close(self: Box<Self>) {
         // The file was only read; there is nothing a failed close could lose.
-        let _ = finished(tokio::spawn(async move { self.file.close().await })).await;
+        let _ = finished(tokio::spawn(async move {
+            let Opened(file) = self.0.stop().await;
+            file.close().await
+        }))
+        .await;
     }
 }
 
@@ -79,6 +99,9 @@ pub(super) struct WireWrite {
     pub(super) file: FileWriter,
     /// Where this writer began. The library counts from there.
     pub(super) base: u64,
+    /// Which file it is, when the server said so as it was created. The
+    /// library knows only what it asked itself.
+    pub(super) identity: Option<smb2::FileIdentity>,
 }
 
 #[async_trait]
@@ -98,7 +121,10 @@ impl EngineWrite for WireWrite {
             .flush_checkpoint()
             .await
             .map_err(|error| self.engine.cause(error))?;
-        Ok((flushed.offset, flushed.identity.map(identity)))
+        Ok((
+            flushed.offset,
+            flushed.identity.or(self.identity).map(identity),
+        ))
     }
 
     fn confirmed(&self) -> u64 {
@@ -107,7 +133,9 @@ impl EngineWrite for WireWrite {
 
     async fn finish(self: Box<Self>) -> Result<u64, ShareError> {
         self.engine.alive()?;
-        let Self { engine, file, base } = *self;
+        let Self {
+            engine, file, base, ..
+        } = *self;
         let written = file.finish().await.map_err(|error| engine.cause(error))?;
         Ok(base.saturating_add(written))
     }
@@ -253,13 +281,273 @@ pub(super) fn file_time(at: SystemTime) -> FileTime {
     FileTime(steps.clamp(1, i64::MAX.unsigned_abs()))
 }
 
-fn len_of(bytes: &[u8]) -> u32 {
-    u32::try_from(bytes.len()).unwrap_or(u32::MAX)
-}
-
 #[cfg(test)]
 mod tests {
+    use smb2::types::status::NtStatus;
+
+    use super::super::scripted::{Asked, FILE, MAX_TRANSFER, Request, Script, Server, connected};
     use super::*;
+    use crate::engine::Engine;
+    use crate::path::SharePath;
+
+    /// Fails a test that would otherwise wait for ever.
+    async fn within<T>(wait: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(60), wait)
+            .await
+            .expect("in time")
+    }
+
+    /// One read of the largest size, counted from the start of the file.
+    fn part(number: u64) -> u64 {
+        number * u64::from(MAX_TRANSFER)
+    }
+
+    fn content(number: u64) -> Vec<u8> {
+        vec![number as u8 + 1; MAX_TRANSFER as usize]
+    }
+
+    /// Expects a read of one whole part, and says which.
+    async fn whole(server: &mut Server) -> (Request, u64) {
+        let request = server.next().await;
+        let Asked::Read(asked) = &request.asked else {
+            panic!("not a read");
+        };
+        assert_eq!((asked.file_id, asked.length), (FILE, MAX_TRANSFER));
+        let number = asked.offset / part(1);
+        assert_eq!(asked.offset, part(number));
+        (request, number)
+    }
+
+    /// A reader of a file of `parts` parts that has read the first one.
+    async fn started(parts: u64) -> (Box<dyn EngineRead>, Server) {
+        let (engine, mut server) = connected(Script::default()).await;
+        let name = SharePath::parse("file", NamePolicy::Refuse).unwrap();
+        let (opened, _) = tokio::join!(
+            engine.open_read(&name),
+            server.opened_with(FILE, part(parts))
+        );
+        let mut reader = opened.unwrap();
+        let (first, ()) = tokio::join!(reader.read_at(0, MAX_TRANSFER), async {
+            let (request, number) = whole(&mut server).await;
+            server.read(&request, content(number)).await;
+        });
+        assert!(first == Ok(content(0)));
+        (reader, server)
+    }
+
+    /// The reads that were sent before the file was closed, and nothing else.
+    async fn closed_after_reads(server: &mut Server) {
+        loop {
+            match server.next().await.asked {
+                Asked::Read(asked) => assert_eq!(asked.file_id, FILE),
+                Asked::Close(file) => {
+                    assert_eq!(file, FILE);
+                    return;
+                }
+                _ => panic!("neither a read nor the close"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_in_order_overlap_and_are_closed_after_the_last() {
+        within(async {
+            let (mut reader, mut server) = started(20).await;
+            let (second, ()) = tokio::join!(reader.read_at(part(1), MAX_TRANSFER), async {
+                let (needed, first) = whole(&mut server).await;
+                let (ahead, next) = whole(&mut server).await;
+                assert_eq!((first, next), (1, 2));
+                server.read(&ahead, content(next)).await;
+                server.read(&needed, content(first)).await;
+            });
+            assert!(second == Ok(content(1)));
+            // The one after is on its way before anything asks for it.
+            let (ahead, number) = whole(&mut server).await;
+            assert_eq!(number, 3);
+            assert!(reader.read_at(part(2), MAX_TRANSFER).await == Ok(content(2)));
+            server.read(&ahead, content(number)).await;
+            assert!(reader.read_at(part(3), MAX_TRANSFER).await == Ok(content(3)));
+            drop(reader);
+            closed_after_reads(&mut server).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_reader_closes_with_reads_unanswered() {
+        within(async {
+            let (mut reader, mut server) = started(20).await;
+            let (second, _unanswered) =
+                tokio::join!(reader.read_at(part(1), MAX_TRANSFER), async {
+                    let (needed, number) = whole(&mut server).await;
+                    let ahead = whole(&mut server).await;
+                    server.read(&needed, content(number)).await;
+                    ahead
+                });
+            assert!(second == Ok(content(1)));
+            tokio::select! {
+                () = reader.close() => panic!("the close is not answered"),
+                () = closed_after_reads(&mut server) => {}
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_short_reply_among_overlapping_ones_is_asked_for_the_rest() {
+        within(async {
+            let (mut reader, mut server) = started(4).await;
+            let short = MAX_TRANSFER as usize - 1000;
+            let (second, ()) = tokio::join!(reader.read_at(part(1), MAX_TRANSFER), async {
+                let (needed, first) = whole(&mut server).await;
+                let (ahead, next) = whole(&mut server).await;
+                server.read(&ahead, content(next)).await;
+                server.read(&needed, content(first)[..short].to_vec()).await;
+                let rest = server.next().await;
+                let Asked::Read(asked) = &rest.asked else {
+                    panic!("not a read");
+                };
+                assert_eq!((asked.offset, asked.length), (part(1) + short as u64, 1000));
+                server.read(&rest, content(first)[short..].to_vec()).await;
+            });
+            assert!(second == Ok(content(1)));
+            assert!(reader.read_at(part(2), MAX_TRANSFER).await == Ok(content(2)));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_refusal_ahead_answers_the_call_that_reaches_it_once() {
+        within(async {
+            for (status, answer) in [
+                (NtStatus::ACCESS_DENIED, Err(ShareError::AccessDenied)),
+                (NtStatus::END_OF_FILE, Ok(Vec::new())),
+            ] {
+                let (mut reader, mut server) = started(3).await;
+                let (second, ()) = tokio::join!(reader.read_at(part(1), MAX_TRANSFER), async {
+                    let (needed, first) = whole(&mut server).await;
+                    let (ahead, _) = whole(&mut server).await;
+                    server.refuse(&ahead, status).await;
+                    server.read(&needed, content(first)).await;
+                });
+                assert!(second == Ok(content(1)));
+                assert_eq!(reader.read_at(part(2), MAX_TRANSFER).await, answer);
+                let (again, ()) = tokio::join!(reader.read_at(part(2), MAX_TRANSFER), async {
+                    let (request, number) = whole(&mut server).await;
+                    server.read(&request, content(number)).await;
+                });
+                assert!(again == Ok(content(2)));
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_lost_under_overlapping_reads_is_lost_for_good() {
+        within(async {
+            let (mut reader, mut server) = started(20).await;
+            let (second, ()) = tokio::join!(reader.read_at(part(1), MAX_TRANSFER), async {
+                whole(&mut server).await;
+                whole(&mut server).await;
+                drop(server);
+            });
+            let lost = Err(ShareError::ConnectionLost);
+            assert_eq!(second, lost);
+            assert_eq!(reader.read_at(part(1), MAX_TRANSFER).await, lost);
+            reader.close().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_server_that_funds_few_requests_is_read_to_the_end() {
+        const PARTS: u64 = 40;
+        within(async {
+            let script = Script {
+                grant: 4,
+                ..Script::default()
+            };
+            let (engine, mut server) = connected(script).await;
+            let name = SharePath::parse("file", NamePolicy::Refuse).unwrap();
+            let (opened, _) = tokio::join!(
+                engine.open_read(&name),
+                server.opened_with(FILE, part(PARTS))
+            );
+            let mut reader = opened.unwrap();
+            // From here on each answer gives back what its request took.
+            server.set_grant(8);
+            let funded = engine.conn.credits();
+            assert!((8..64).contains(&funded), "{funded}");
+            let reading = async {
+                for number in 0..PARTS {
+                    let read = reader.read_at(part(number), MAX_TRANSFER).await;
+                    assert!(read == Ok(content(number)));
+                }
+                reader.close().await;
+            };
+            let serving = async {
+                for expected in 0..PARTS {
+                    let (request, number) = whole(&mut server).await;
+                    assert_eq!(number, expected);
+                    server.read(&request, content(number)).await;
+                }
+                assert_eq!(server.closed().await, FILE);
+            };
+            tokio::join!(reading, serving);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn short_calls_in_order_become_long_requests_that_are_funded() {
+        const PARTS: u64 = 40;
+        const PIECE: u32 = MAX_TRANSFER / 8;
+        within(async {
+            let script = Script {
+                grant: 4,
+                ..Script::default()
+            };
+            let (engine, mut server) = connected(script).await;
+            let name = SharePath::parse("file", NamePolicy::Refuse).unwrap();
+            let (opened, _) = tokio::join!(
+                engine.open_read(&name),
+                server.opened_with(FILE, part(PARTS))
+            );
+            let mut reader = opened.unwrap();
+            server.set_grant(8);
+            let reading = async {
+                for piece in 0..PARTS * 8 {
+                    let offset = piece * u64::from(PIECE);
+                    let read = reader.read_at(offset, PIECE).await.unwrap();
+                    let same = |&byte| byte == (piece / 8) as u8 + 1;
+                    assert!(read.len() == PIECE as usize && read.iter().all(same));
+                }
+                reader.close().await;
+            };
+            let serving = async {
+                let (mut at, mut longest, mut requests) = (0, 0, 0);
+                while at < part(PARTS) {
+                    let request = server.next().await;
+                    let Asked::Read(asked) = &request.asked else {
+                        panic!("not a read");
+                    };
+                    assert_eq!(asked.offset, at);
+                    assert!(asked.length <= MAX_TRANSFER);
+                    at += u64::from(asked.length);
+                    longest = longest.max(asked.length);
+                    requests += 1;
+                    let bytes = (asked.offset..at).map(|at| (at / part(1)) as u8 + 1);
+                    let bytes = bytes.collect();
+                    server.read(&request, bytes).await;
+                }
+                assert!(longest >= 4 * PIECE, "{longest}");
+                assert!(requests < PARTS * 5, "{requests}");
+                assert_eq!(server.closed().await, FILE);
+            };
+            tokio::join!(reading, serving);
+        })
+        .await;
+    }
 
     #[test]
     fn times_survive_the_way_there_and_back() {

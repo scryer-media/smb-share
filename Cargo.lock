@@ -149,6 +149,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc-turbo"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8740aed1f6ea9f1f844b5a7e5fa0f3bb0fe1409a6bf43efa7598533a7724ecef"
+
+[[package]]
 name = "crypto-common"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -492,10 +498,11 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smb-share"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
+ "crc-turbo",
  "smb2",
  "thiserror",
  "tokio",
@@ -503,12 +510,13 @@ dependencies = [
 
 [[package]]
 name = "smb2"
-version = "0.44.0"
-source = "git+https://github.com/scryer-media/smb2.git?rev=bd12a6ec4eb3d50b820e3cfd93936dfd002216d8#bd12a6ec4eb3d50b820e3cfd93936dfd002216d8"
+version = "0.45.2"
+source = "git+https://github.com/scryer-media/smb2.git?rev=318674631783ddab05e72dc6de5afa534e9fe1ec#318674631783ddab05e72dc6de5afa534e9fe1ec"
 dependencies = [
  "aes",
  "async-trait",
  "aws-lc-rs",
+ "bytes",
  "ccm",
  "digest",
  "futures-util",

@@ -7,8 +7,8 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use smb2::client::connection::Frame;
@@ -20,11 +20,11 @@ use smb2::msg::query_info::{InfoType, QueryInfoRequest, QueryInfoResponse};
 use smb2::msg::read::{ReadRequest, ReadResponse};
 use smb2::msg::set_info::SetInfoRequest;
 use smb2::msg::write::{WriteRequest, WriteResponse};
-use smb2::pack::{FileTime, Pack, ReadCursor, Unpack};
+use smb2::pack::{FileTime, Pack, ReadCursor, Unpack, WriteCursor};
 use smb2::types::flags::FileAccessMask;
 use smb2::types::status::NtStatus;
 use smb2::types::{Command, CreditCharge, FileId};
-use smb2::{FileAttributes, UPLOAD_CHUNK_SIZE};
+use smb2::{Bytes, FileAttributes, UPLOAD_CHUNK_SIZE};
 use tokio::sync::{OwnedRwLockReadGuard, OwnedSemaphorePermit, RwLock};
 use tokio::task::JoinHandle;
 
@@ -37,8 +37,9 @@ use crate::work::WorkOpen;
 
 /// The bytes one credit pays for.
 const UNIT: u32 = 64 * 1024;
-/// What all the work files of a connection may have in flight, in credits:
-/// 16 MiB, which is 32 parts of the largest size.
+/// What all the work files and the readers of a connection may have in flight,
+/// in credits: 16 MiB, which is 32 parts of the largest size. A reader's one
+/// request for what its caller waits for goes out whether or not there is room.
 pub(super) const WINDOW: usize = 256;
 /// The most parts one call has in flight or waiting to be collected.
 const PARTS: usize = 32;
@@ -46,6 +47,8 @@ const PARTS: usize = 32;
 /// is asked to put them.
 const WRITE_DATA_OFFSET: u16 = 0x70;
 const READ_DATA_OFFSET: u8 = 0x50;
+/// FileDispositionInformation
+const DISPOSITION_INFORMATION: u8 = 13;
 /// FileAllocationInformation
 const ALLOCATION_INFORMATION: u8 = 19;
 /// FileEndOfFileInformation
@@ -133,7 +136,7 @@ pub(super) async fn open(
 }
 
 impl WireEngine {
-    async fn ask(
+    pub(super) async fn ask(
         &self,
         command: Command,
         request: &dyn Pack,
@@ -151,7 +154,11 @@ impl WireEngine {
     }
 
     /// The body of a reply that says the request was done.
-    fn answer<T: Unpack>(&self, command: Command, reply: &Frame) -> Result<T, ShareError> {
+    pub(super) fn answer<T: Unpack>(
+        &self,
+        command: Command,
+        reply: &Frame,
+    ) -> Result<T, ShareError> {
         if reply.header.status != NtStatus::SUCCESS {
             return Err(convert::status(command, reply.header.status));
         }
@@ -177,11 +184,24 @@ impl WireEngine {
         self.alive()?;
         Ok((len, permit))
     }
+
+    /// Room for a request that may as well be sent later, when both the
+    /// window and the credits on hand have it now. Taken without a wait, so
+    /// nothing waits here for what a reader holds itself.
+    pub(super) fn room_now(&self, len: u32) -> Option<OwnedSemaphorePermit> {
+        let charge = charge(len);
+        if self.conn.credits() < charge {
+            return None;
+        }
+        Arc::clone(&self.window)
+            .try_acquire_many_owned(cost(charge, self.conn.credit_ceiling()))
+            .ok()
+    }
 }
 
 /// How many bytes one request carries. As uploads do, no more than 512 KiB,
 /// and no more than half of what a server with a small window will ever fund.
-fn part_size(most: u32, ceiling: Option<u16>) -> u32 {
+pub(super) fn part_size(most: u32, ceiling: Option<u16>) -> u32 {
     fundable(most.min(UPLOAD_CHUNK_SIZE), ceiling)
 }
 
@@ -195,8 +215,118 @@ pub(super) fn fundable(most: u32, ceiling: Option<u16>) -> u32 {
 }
 
 /// The credits a request for `len` bytes costs.
-fn charge(len: u32) -> u16 {
+pub(super) fn charge(len: u32) -> u16 {
     u16::try_from(len.div_ceil(UNIT).max(1)).unwrap_or(u16::MAX)
+}
+
+pub(super) fn read_request(file_id: FileId, offset: u64, length: u32) -> ReadRequest {
+    ReadRequest {
+        padding: READ_DATA_OFFSET,
+        flags: 0,
+        length,
+        offset,
+        file_id,
+        minimum_count: 0,
+        channel: 0,
+        remaining_bytes: 0,
+        read_channel_info: Vec::new(),
+    }
+}
+
+pub(super) fn write_request(file_id: FileId, offset: u64, data: Vec<u8>) -> WriteRequest {
+    WriteRequest {
+        data_offset: WRITE_DATA_OFFSET,
+        offset,
+        file_id,
+        channel: 0,
+        remaining_bytes: 0,
+        write_channel_info_offset: 0,
+        write_channel_info_length: 0,
+        flags: 0,
+        data,
+    }
+}
+
+/// A write that lets go of its bytes once they are in a message. The request
+/// itself is kept until the answer comes, and would keep them as long.
+struct Outgoing {
+    file_id: FileId,
+    offset: u64,
+    len: u32,
+    /// Gone once the request is packed, which happens once.
+    data: Mutex<Option<Bytes>>,
+}
+
+impl Outgoing {
+    fn new(file_id: FileId, offset: u64, data: Bytes) -> Self {
+        Self {
+            file_id,
+            offset,
+            len: u32::try_from(data.len()).unwrap_or(u32::MAX),
+            data: Mutex::new(Some(data)),
+        }
+    }
+}
+
+/// The same bytes as a [`write_request`] makes.
+impl Pack for Outgoing {
+    fn pack(&self, cursor: &mut WriteCursor) {
+        cursor.write_u16_le(WriteRequest::STRUCTURE_SIZE);
+        cursor.write_u16_le(WRITE_DATA_OFFSET);
+        cursor.write_u32_le(self.len);
+        cursor.write_u64_le(self.offset);
+        cursor.write_u64_le(self.file_id.persistent);
+        cursor.write_u64_le(self.file_id.volatile);
+        // The channel, the bytes that remain, where the channel's information
+        // is and how long, and the flags: 16 bytes, none of them used.
+        cursor.write_zeros(16);
+        let data = self.data.lock();
+        // Packed again, the length above would promise bytes that do not
+        // follow, and a server refuses that. No other bytes could go out.
+        if let Some(data) = data.unwrap_or_else(PoisonError::into_inner).take() {
+            cursor.write_bytes(&data);
+        }
+    }
+}
+
+/// The bytes a write has not sent yet.
+enum Rest<'a> {
+    /// The caller's, which may change once the call is over or dropped. The
+    /// requests go on without the caller, so each takes a copy of its part.
+    Lent(&'a [u8]),
+    /// Handed over, so that the requests share them.
+    Given(Bytes),
+}
+
+impl Rest<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Lent(bytes) => bytes.len(),
+            Self::Given(bytes) => bytes.len(),
+        }
+    }
+
+    /// The next part, of up to `len` bytes.
+    fn part(&mut self, len: usize) -> Bytes {
+        let len = len.min(self.len());
+        match self {
+            Self::Lent(bytes) => {
+                let (part, after) = bytes.split_at(len);
+                *bytes = after;
+                Bytes::copy_from_slice(part)
+            }
+            Self::Given(bytes) => bytes.split_to(len),
+        }
+    }
+}
+
+/// Whether the server wrote all that it was sent.
+pub(super) fn is_whole(sent: u32, wrote: u32) -> Result<(), ShareError> {
+    match wrote.cmp(&sent) {
+        std::cmp::Ordering::Equal => Ok(()),
+        std::cmp::Ordering::Less => Err(ShareError::ShortWrite { sent, wrote }),
+        std::cmp::Ordering::Greater => Err(ShareError::Malformed),
+    }
 }
 
 /// What a request takes of the window. More than its credits when the server
@@ -221,78 +351,75 @@ impl OpenFile {
     ) -> Result<(Self, CreateResponse), ShareError> {
         let reply = engine.ask(Command::Create, request, 1).await?;
         let opened: CreateResponse = engine.answer(Command::Create, &reply)?;
-        let file = Self {
-            engine,
-            id: opened.file_id,
-            closing: AtomicBool::new(false),
-        };
-        Ok((file, opened))
+        Ok((Self::held(engine, opened.file_id), opened))
     }
 
-    async fn write(&self, offset: u64, data: Vec<u8>) -> Result<(), ShareError> {
-        let sent = u32::try_from(data.len()).unwrap_or(u32::MAX);
-        let request = WriteRequest {
-            data_offset: WRITE_DATA_OFFSET,
-            offset,
-            file_id: self.id,
-            channel: 0,
-            remaining_bytes: 0,
-            write_channel_info_offset: 0,
-            write_channel_info_length: 0,
-            flags: 0,
-            data,
-        };
+    /// A file the server has just opened, for this to close.
+    pub(super) fn held(engine: WireEngine, id: FileId) -> Self {
+        Self {
+            engine,
+            id,
+            closing: AtomicBool::new(false),
+        }
+    }
+
+    async fn write(&self, offset: u64, data: Bytes) -> Result<(), ShareError> {
+        let request = Outgoing::new(self.id, offset, data);
+        let sent = request.len;
         let reply = self
             .engine
             .ask(Command::Write, &request, charge(sent))
             .await?;
         let WriteResponse { count: wrote, .. } = self.engine.answer(Command::Write, &reply)?;
-        match wrote.cmp(&sent) {
-            std::cmp::Ordering::Equal => Ok(()),
-            std::cmp::Ordering::Less => Err(ShareError::ShortWrite { sent, wrote }),
-            std::cmp::Ordering::Greater => Err(ShareError::Malformed),
-        }
+        is_whole(sent, wrote)
     }
 
-    /// Up to `len` bytes; fewer only at the end of the file.
-    pub(super) async fn read(&self, offset: u64, len: u32) -> Result<Vec<u8>, ShareError> {
-        let mut bytes = Vec::new();
+    /// Up to `len` bytes; fewer only at the end of the file. They are the
+    /// reply's own unless it takes more than one reply.
+    pub(super) async fn read(&self, offset: u64, len: u32) -> Result<Bytes, ShareError> {
+        let mut first = Bytes::new();
+        // Everything so far, once that is more than the first reply brought.
+        let mut all = Vec::new();
         loop {
-            let have = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            let have = u32::try_from(first.len().max(all.len())).unwrap_or(u32::MAX);
             let left = len.saturating_sub(have);
             if left == 0 {
-                return Ok(bytes);
+                break;
             }
-            let request = ReadRequest {
-                padding: READ_DATA_OFFSET,
-                flags: 0,
-                length: left,
-                offset: offset.saturating_add(u64::from(have)),
-                file_id: self.id,
-                minimum_count: 0,
-                channel: 0,
-                remaining_bytes: 0,
-                read_channel_info: Vec::new(),
-            };
+            let at = offset.saturating_add(u64::from(have));
+            let request = read_request(self.id, at, left);
             let reply = self
                 .engine
                 .ask(Command::Read, &request, charge(left))
                 .await?;
             if reply.header.status == NtStatus::END_OF_FILE {
-                return Ok(bytes);
+                break;
             }
-            let ReadResponse { mut data, .. } = self.engine.answer(Command::Read, &reply)?;
+            if reply.header.status != NtStatus::SUCCESS {
+                return Err(convert::status(Command::Read, reply.header.status));
+            }
+            // A view of the reply, checked against its length.
+            let mut data =
+                ReadResponse::payload(&reply.body).map_err(|error| self.engine.cause(error))?;
             if data.is_empty() {
-                return Ok(bytes);
+                break;
             }
             // A server may answer with more than it was asked for.
             data.truncate(usize::try_from(left).unwrap_or(usize::MAX));
-            if bytes.is_empty() {
-                bytes = data;
+            if first.is_empty() {
+                first = data;
             } else {
-                bytes.extend_from_slice(&data);
+                if all.is_empty() {
+                    all.extend_from_slice(&first);
+                }
+                all.extend_from_slice(&data);
             }
         }
+        Ok(if all.is_empty() {
+            first
+        } else {
+            Bytes::from(all)
+        })
     }
 
     pub(super) fn id(&self) -> FileId {
@@ -412,7 +539,7 @@ impl OpenFile {
         facts(&found.output_buffer, volume).ok_or(ShareError::Malformed)
     }
 
-    async fn len(&self) -> Result<u64, ShareError> {
+    pub(super) async fn len(&self) -> Result<u64, ShareError> {
         let request = QueryInfoRequest {
             info_type: InfoType::File,
             file_info_class: STANDARD_INFORMATION,
@@ -425,6 +552,23 @@ impl OpenFile {
         let reply = self.engine.ask(Command::QueryInfo, &request, 1).await?;
         let found: QueryInfoResponse = self.engine.answer(Command::QueryInfo, &reply)?;
         end_of_file(&found.output_buffer).ok_or(ShareError::Malformed)
+    }
+
+    /// Has the server remove the file when it is closed, whatever its name is
+    /// by now. The file must be open for deleting.
+    pub(super) async fn mark_removed(&self) -> Result<(), ShareError> {
+        let request = SetInfoRequest {
+            info_type: InfoType::File,
+            file_info_class: DISPOSITION_INFORMATION,
+            additional_information: 0,
+            file_id: self.id,
+            buffer: vec![1],
+        };
+        let reply = self.engine.ask(Command::SetInfo, &request, 1).await?;
+        match reply.header.status {
+            NtStatus::SUCCESS => Ok(()),
+            refused => Err(convert::status(Command::SetInfo, refused)),
+        }
     }
 
     pub(super) async fn flush(&self) -> Result<(), ShareError> {
@@ -504,13 +648,13 @@ impl WireWork {
     async fn send(
         &self,
         offset: u64,
-        bytes: &[u8],
+        mut rest: Rest<'_>,
         parts: &mut VecDeque<JoinHandle<Result<(), ShareError>>>,
     ) -> Result<(), ShareError> {
         let held = self.shared().await;
         let engine = &self.file.engine;
-        let (mut at, mut rest) = (offset, bytes);
-        while !rest.is_empty() {
+        let mut at = offset;
+        while rest.len() > 0 {
             while parts.len() >= PARTS || parts.front().is_some_and(JoinHandle::is_finished) {
                 if let Some(part) = parts.pop_front() {
                     finished(part).await?;
@@ -519,24 +663,19 @@ impl WireWork {
             let (len, permit) = engine
                 .room(rest.len(), engine.capabilities.max_write)
                 .await?;
-            let cut = usize::try_from(len).unwrap_or(usize::MAX).min(rest.len());
-            let (part, after) = rest.split_at(cut);
-            let (file, held, data) = (Arc::clone(&self.file), Arc::clone(&held), part.to_vec());
+            let data = rest.part(usize::try_from(len).unwrap_or(usize::MAX));
+            let (file, held) = (Arc::clone(&self.file), Arc::clone(&held));
             parts.push_back(tokio::spawn(async move {
                 let written = file.write(at, data).await;
                 drop((permit, held));
                 written
             }));
             at = at.saturating_add(u64::from(len));
-            rest = after;
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl EngineWork for WireWork {
-    async fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), ShareError> {
+    async fn write_all(&self, offset: u64, bytes: Rest<'_>) -> Result<(), ShareError> {
         self.file.engine.alive()?;
         let mut parts = VecDeque::new();
         let mut written = self.send(offset, bytes, &mut parts).await;
@@ -546,12 +685,24 @@ impl EngineWork for WireWork {
         }
         written
     }
+}
+
+#[async_trait]
+impl EngineWork for WireWork {
+    async fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), ShareError> {
+        self.write_all(offset, Rest::Lent(bytes)).await
+    }
+
+    async fn write_vec_at(&self, offset: u64, bytes: Vec<u8>) -> Result<(), ShareError> {
+        self.write_all(offset, Rest::Given(Bytes::from(bytes)))
+            .await
+    }
 
     async fn read_at(&self, offset: u64, into: &mut [u8]) -> Result<usize, ShareError> {
         let engine = &self.file.engine;
         engine.alive()?;
         let held = self.shared().await;
-        let mut parts: VecDeque<(u32, JoinHandle<Result<Vec<u8>, ShareError>>)> = VecDeque::new();
+        let mut parts: VecDeque<(u32, JoinHandle<Result<Bytes, ShareError>>)> = VecDeque::new();
         let (mut asked, mut read) = (0, 0);
         loop {
             if asked < into.len() && parts.len() < PARTS {
@@ -646,6 +797,10 @@ impl EngineWork for WireWork {
             .await
     }
 
+    async fn settle(&self) {
+        drop(self.gate.write().await);
+    }
+
     async fn close(self: Box<Self>) -> Result<(), ShareError> {
         let Self { file, gate } = *self;
         finished(tokio::spawn(async move {
@@ -658,9 +813,12 @@ impl EngineWork for WireWork {
 
 #[cfg(test)]
 mod tests {
+    use smb2::msg::negotiate::{CIPHER_AES_128_GCM, SIGNING_AES_CMAC, SIGNING_AES_GMAC};
+    use smb2::msg::session_setup::SessionFlags;
+
     use super::super::scripted::{Asked, FILE, MAX_TRANSFER, Script, Server, VOLUME, connected};
     use super::*;
-    use crate::engine::Engine;
+    use crate::engine::{Engine, Protection};
     use crate::error::Command as Failed;
     use crate::path::NamePolicy;
     use crate::work::WorkHandle;
@@ -695,6 +853,46 @@ mod tests {
     ) -> JoinHandle<Result<(), ShareError>> {
         let file = Arc::clone(file);
         tokio::spawn(async move { file.write_at(offset, &bytes).await })
+    }
+
+    /// The library has a reader of these replies that copies the bytes, and one
+    /// that does not. Both have to take and refuse the same replies.
+    #[test]
+    fn a_reply_is_read_in_place_as_the_library_reads_it() {
+        let mut packed = WriteCursor::new();
+        ReadResponse {
+            data_offset: READ_DATA_OFFSET,
+            data_remaining: 0,
+            flags: 0,
+            data: (0..100).collect(),
+        }
+        .pack(&mut packed);
+        let whole = packed.into_inner();
+        let changed = |at: usize, to: &[u8]| {
+            let mut body = whole.clone();
+            body[at..at + to.len()].copy_from_slice(to);
+            body
+        };
+        let mut bodies = vec![
+            changed(0, &[16]),
+            changed(4, &[0; 4]),
+            changed(4, &[0xFF; 4]),
+            [whole.as_slice(), &[0xEE; 7]].concat(),
+        ];
+        bodies.extend((0..=whole.len()).map(|len| whole[..len].to_vec()));
+        for body in bodies {
+            let library = ReadResponse::unpack(&mut ReadCursor::new(&body))
+                .map(|reply| reply.data)
+                .map_err(convert::error);
+            let body = Bytes::from(body);
+            let read = ReadResponse::payload(&body).map_err(convert::error);
+            if let Ok(read) = &read
+                && !read.is_empty()
+            {
+                assert_eq!(read.as_ptr(), body[16..].as_ptr(), "in place");
+            }
+            assert_eq!(read.map(Vec::from), library, "{} bytes", body.len());
+        }
     }
 
     #[tokio::test]
@@ -882,7 +1080,11 @@ mod tests {
     async fn a_flush_follows_the_writes_before_it_and_says_what_the_server_said() {
         let (_engine, file, mut server) = work(Script::default()).await;
         for (status, expected) in [
-            (NtStatus::SUCCESS, Ok(())),
+            // The server's word is not enough for a write nobody saw answered.
+            (
+                NtStatus::SUCCESS,
+                Err(ShareError::RangeUnknown { offset: 0, len: 10 }),
+            ),
             (NtStatus::NOT_SUPPORTED, Err(ShareError::FlushUnsupported)),
             (
                 NtStatus::INVALID_DEVICE_REQUEST,
@@ -917,6 +1119,52 @@ mod tests {
             }
             assert_eq!(flushing.await.unwrap(), expected);
         }
+
+        let writing = write(&file, 0, vec![1; 10]);
+        let (request, _, _) = server.write().await;
+        server.wrote(&request, 10).await;
+        assert_eq!(writing.await.unwrap(), Ok(()));
+        let (flushed, ()) = tokio::join!(file.flush(), async {
+            let request = server.next().await;
+            assert!(matches!(request.asked, Asked::Flush(FILE)));
+            server.flushed(&request).await;
+        });
+        assert_eq!(flushed, Ok(()));
+    }
+
+    /// The server may take overlapping writes in any order, so the first must
+    /// be over before the second goes out.
+    #[tokio::test]
+    async fn a_range_is_written_again_only_after_the_dropped_write_is_answered() {
+        let (_engine, file, mut server) = work(Script::default()).await;
+        let dropped = write(&file, 0, vec![1; 10]);
+        let (stale, _, _) = server.write().await;
+        dropped.abort();
+        assert!(dropped.await.unwrap_err().is_cancelled());
+
+        // A write that does not touch the range has nothing to wait for.
+        let apart = write(&file, 100, vec![3; 10]);
+        let (request, offset, _) = server.write().await;
+        assert_eq!(offset, 100);
+        server.wrote(&request, 10).await;
+        assert_eq!(apart.await.unwrap(), Ok(()));
+        let again = write(&file, 5, vec![2; 10]);
+        tokio::select! {
+            _ = server.next() => panic!("a request before the answer"),
+            () = async {
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+
+        // Refused, which nobody hears of.
+        server.refuse(&stale, NtStatus::DISK_FULL).await;
+        let (request, offset, data) = server.write().await;
+        assert_eq!((offset, data), (5, vec![2; 10]));
+        server.wrote(&request, 10).await;
+        assert_eq!(again.await.unwrap(), Ok(()));
+        assert_eq!(file.unknown_ranges(), [0..5]);
     }
 
     #[tokio::test]
@@ -1370,5 +1618,203 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn content(len: usize) -> Vec<u8> {
+        // 251 is prime, so no two parts look alike.
+        (0_u8..=250).cycle().take(len).collect()
+    }
+
+    #[test]
+    fn an_outgoing_write_is_packed_as_the_library_packs_one_and_lets_go() {
+        for len in [1, 100, PART] {
+            let data = Bytes::from(content(len));
+            let mut expected = WriteCursor::new();
+            write_request(FILE, 12_345, data.to_vec()).pack(&mut expected);
+            let request = Outgoing::new(FILE, 12_345, data.clone());
+            assert!(!data.is_unique());
+            let mut packed = WriteCursor::new();
+            request.pack(&mut packed);
+            assert!(packed.into_inner() == expected.into_inner(), "{len} bytes");
+            assert!(data.is_unique(), "the request still holds its bytes");
+            // Never other bytes, should it ever be packed again: fewer than it
+            // says, which no server takes.
+            let mut again = WriteCursor::new();
+            request.pack(&mut again);
+            assert_eq!(again.position(), 48);
+        }
+    }
+
+    #[test]
+    fn only_lent_bytes_are_copied() {
+        let bytes = content(100);
+        let mut rest = Rest::Lent(&bytes);
+        let part = rest.part(60);
+        assert_ne!(part.as_ptr(), bytes.as_ptr());
+        assert_eq!((part, rest.len()), (Bytes::from(content(60)), 40));
+
+        let start = bytes.as_ptr();
+        let mut rest = Rest::Given(Bytes::from(bytes));
+        let parts = [rest.part(60), rest.part(60)];
+        assert_eq!(rest.len(), 0);
+        assert_eq!(parts[0].as_ptr(), start);
+        assert_eq!(parts[1].as_ptr(), start.wrapping_add(60));
+        assert_eq!(parts.concat(), content(100));
+    }
+
+    /// How a session can protect what it sends.
+    fn protections() -> [(Script, Protection); 4] {
+        let keyed = Script {
+            user: "user",
+            session: SessionFlags(0),
+            ..Script::default()
+        };
+        let signed = |signing| Script {
+            signing: Some(signing),
+            ..keyed
+        };
+        [
+            (Script::default(), Protection::Unprotected),
+            (signed(SIGNING_AES_CMAC), Protection::Signed),
+            (signed(SIGNING_AES_GMAC), Protection::Signed),
+            (
+                Script {
+                    cipher: Some(CIPHER_AES_128_GCM),
+                    ..signed(SIGNING_AES_CMAC)
+                },
+                Protection::Encrypted,
+            ),
+        ]
+    }
+
+    /// The scripted server checks each signature and tag.
+    #[tokio::test]
+    async fn every_byte_arrives_at_its_place_around_the_ends_of_parts() {
+        const CREDIT: usize = UNIT as usize;
+        for (script, protection) in protections() {
+            let (engine, file, mut server) = work(script).await;
+            assert_eq!(engine.capabilities.protection, protection);
+            for len in [
+                1,
+                CREDIT - 1,
+                CREDIT,
+                CREDIT + 1,
+                PART - 1,
+                PART,
+                PART + 1,
+                2 * PART - 1,
+                2 * PART,
+                2 * PART + 1,
+            ] {
+                let bytes = content(len);
+                for given in [false, true] {
+                    let (file, bytes) = (Arc::clone(&file), bytes.clone());
+                    let expected = bytes.clone();
+                    let writing = tokio::spawn(async move {
+                        if given {
+                            file.write_vec_at(7, bytes).await
+                        } else {
+                            file.write_at(7, &bytes).await
+                        }
+                    });
+                    let mut found = vec![0; len];
+                    for _ in 0..len.div_ceil(PART) {
+                        let (request, offset, data) = server.write().await;
+                        let at = usize::try_from(offset).unwrap() - 7;
+                        assert_eq!(at % PART, 0);
+                        assert_eq!(data.len(), PART.min(len - at));
+                        found[at..at + data.len()].copy_from_slice(&data);
+                        server.wrote(&request, data.len() as u32).await;
+                    }
+                    assert_eq!(writing.await.unwrap(), Ok(()));
+                    assert!(found == expected, "{protection:?}, {len}, given: {given}");
+                }
+            }
+        }
+    }
+
+    /// Runs `call` as far as it gets without anything else running, and drops
+    /// it there.
+    async fn started(call: impl Future<Output = Result<(), ShareError>>) {
+        let mut call = std::pin::pin!(call);
+        std::future::poll_fn(|cx| {
+            assert!(call.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_buffer_that_changes_after_the_call_changes_nothing_on_its_way() {
+        for (script, _) in protections() {
+            let (_engine, file, mut server) = work(script).await;
+            let bytes = content(2 * PART);
+            let mut buffer = bytes.clone();
+            // On one thread the requests have not even been packed yet.
+            started(file.write_at(0, &buffer)).await;
+            buffer.fill(0xFF);
+            for _ in 0..2 {
+                let (request, offset, data) = server.write().await;
+                let at = usize::try_from(offset).unwrap();
+                assert!(data == bytes[at..at + PART]);
+                server.wrote(&request, data.len() as u32).await;
+            }
+        }
+    }
+
+    /// Says when nobody holds the bytes any more.
+    struct Watched(Vec<u8>, Arc<AtomicBool>);
+
+    impl AsRef<[u8]> for Watched {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::Release);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_buffer_handed_over_is_let_go_when_the_last_request_is_made() {
+        let (engine, mut server) = connected(Script::default()).await;
+        let file = WireWork {
+            file: Arc::new(OpenFile::held(engine, FILE)),
+            gate: Arc::default(),
+        };
+        let gone = Arc::new(AtomicBool::new(false));
+        let bytes = Bytes::from_owner(Watched(content(3 * PART), Arc::clone(&gone)));
+        let (written, ()) = tokio::join!(file.write_all(0, Rest::Given(bytes)), async {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                requests.push(server.write().await);
+            }
+            assert!(gone.load(Ordering::Acquire), "before any is answered");
+            for (request, _, data) in requests {
+                server.wrote(&request, data.len() as u32).await;
+            }
+        });
+        assert_eq!(written, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_of_a_given_buffer_leaves_its_range_unknown() {
+        let (_engine, file, mut server) = work(Script::default()).await;
+        assert_eq!(file.write_vec_at(9, Vec::new()).await, Ok(()));
+        started(file.write_vec_at(5, vec![1; 10])).await;
+        assert_eq!(file.unknown_ranges(), [5..15]);
+        let (request, offset, data) = server.write().await;
+        assert_eq!((offset, data), (5, vec![1; 10]));
+        server.wrote(&request, 10).await;
+        let writing = {
+            let file = Arc::clone(&file);
+            tokio::spawn(async move { file.write_vec_at(5, vec![2; 10]).await })
+        };
+        let (request, ..) = server.write().await;
+        server.wrote(&request, 10).await;
+        assert_eq!(writing.await.unwrap(), Ok(()));
+        assert!(file.unknown_ranges().is_empty());
     }
 }
