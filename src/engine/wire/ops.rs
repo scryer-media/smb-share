@@ -436,6 +436,17 @@ fn named(path: &SharePath, at_root: ShareError) -> Result<String, ShareError> {
     }
 }
 
+/// Whether `path` lies inside `folder`. The names differ by case at most, as
+/// one folder's may.
+fn is_below(folder: &SharePath, path: &SharePath) -> bool {
+    let (folder, path) = (folder.components(), path.components());
+    folder.len() < path.len()
+        && folder
+            .iter()
+            .zip(path)
+            .all(|(a, b)| a.as_str().to_lowercase() == b.as_str().to_lowercase())
+}
+
 #[async_trait]
 impl Engine for WireEngine {
     fn capabilities(&self) -> Capabilities {
@@ -541,11 +552,21 @@ impl Engine for WireEngine {
     async fn rename_no_replace(&self, from: &SharePath, to: &SharePath) -> Result<(), ShareError> {
         self.fits(from)?;
         self.fits(to)?;
+        let into_itself = is_below(from, to);
         let from = named(from, ShareError::AccessDenied)?;
         let to = named(to, ShareError::AlreadyExists)?;
         self.run(|mut on| async move {
             let renamed = on.tree.rename(&mut on.conn, &from, &to).await;
-            renamed.map_err(|error| on.cause(error))
+            renamed.map_err(|error| match on.cause(error) {
+                // Windows says this of a folder that is moved into itself,
+                // where Samba says the folder is in use.
+                ShareError::Protocol { status, .. }
+                    if into_itself && status == NtStatus::INVALID_PARAMETER.0 =>
+                {
+                    ShareError::InUse
+                }
+                error => error,
+            })
         })
         .await
     }
@@ -1343,6 +1364,38 @@ mod tests {
             }
         });
         assert_eq!(moved, Err(ShareError::InUse));
+    }
+
+    #[tokio::test]
+    async fn a_folder_moved_into_itself_is_in_use() {
+        let invalid = NtStatus::INVALID_PARAMETER;
+        let other = ShareError::Protocol {
+            command: crate::error::Command::SetInfo,
+            status: invalid.0,
+        };
+        for (to, status, expected) in [
+            ("a/b", invalid, ShareError::InUse),
+            ("A/b/c", invalid, ShareError::InUse),
+            // Only a name inside the folder explains that answer.
+            ("ab/c", invalid, other.clone()),
+            ("b", invalid, other),
+            ("a/b", NtStatus::ACCESS_DENIED, ShareError::AccessDenied),
+        ] {
+            let (engine, mut server) = connected(Script::default()).await;
+            let (from, to) = (path("a"), path(to));
+            let (moved, ()) = tokio::join!(engine.rename_no_replace(&from, &to), async {
+                server.opened(FILE).await;
+                let request = server.next().await;
+                assert!(matches!(request.asked, Asked::SetInfo(_)));
+                server.refuse(&request, status).await;
+                // Windows closes the folder all the same, so the close that
+                // is sent on its own finds nothing open.
+                server.closed().await;
+                let close = server.next().await;
+                server.refuse(&close, NtStatus::FILE_CLOSED).await;
+            });
+            assert_eq!(moved, Err(expected));
+        }
     }
 
     #[tokio::test]
