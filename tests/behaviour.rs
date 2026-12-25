@@ -1299,3 +1299,36 @@ async fn an_exact_reader_makes_no_request_of_its_own() {
         assert_eq!(memory.read_requests() - before, number as u64 + 1);
     }
 }
+
+#[tokio::test]
+async fn an_upload_and_a_work_file_hold_what_was_written_around_the_ends_of_parts() {
+    const PART: usize = 512 * 1024;
+    let (_memory, share, dir) = fresh().await;
+    for len in [1, PART - 1, PART, PART + 1, 2 * PART, 2 * PART + 1] {
+        let bytes = pattern(len, len as u64);
+        let name = at(&dir, &format!("upload-{len}"));
+        let mut upload = share.upload(&name, READ_BACK).await.expect("upload");
+        for piece in bytes.chunks(PART / 3) {
+            let mut buffer = piece.to_vec();
+            upload.write(&buffer).await.expect("write");
+            buffer.fill(0xFF);
+        }
+        let delivered = upload.finish().await.expect("finish");
+        assert_eq!(delivered.size, len as u64);
+        assert!(read_all(&share, &name).await == bytes, "{len} bytes");
+
+        for given in [false, true] {
+            let name = at(&dir, &format!("work-{len}-{given}"));
+            let file = work(&share, &name, WorkOpen::CreateNew).await;
+            if given {
+                file.write_vec_at(3, bytes.clone()).await.expect("write");
+            } else {
+                file.write_at(3, &bytes).await.expect("write");
+            }
+            file.flush().await.expect("flush");
+            file.close().await.expect("close");
+            let held = read_all(&share, &name).await;
+            assert!(held[..3] == [0; 3] && held[3..] == bytes, "{len} bytes");
+        }
+    }
+}

@@ -318,6 +318,10 @@ pub(crate) trait EngineCopy: Send + Sync {
 pub(crate) trait EngineWork: Send + Sync {
     /// Takes every byte or fails. The range ends at or below `i64::MAX`.
     async fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), ShareError>;
+    /// The same, for an engine that can do without a copy of its own.
+    async fn write_vec_at(&self, offset: u64, bytes: Vec<u8>) -> Result<(), ShareError> {
+        self.write_at(offset, &bytes).await
+    }
     /// The bytes read; fewer than asked for only at the end of the file. The
     /// range ends at or below `i64::MAX`.
     async fn read_at(&self, offset: u64, into: &mut [u8]) -> Result<usize, ShareError>;

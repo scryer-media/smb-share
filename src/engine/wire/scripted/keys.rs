@@ -18,6 +18,9 @@ const TRANSFORM: usize = 52;
 const FLAGS: std::ops::Range<usize> = 16..20;
 const SIGNED: u32 = 8;
 const SIGNATURE: std::ops::Range<usize> = 48..64;
+/// Where a request says how far on the next one of its message is, and its id.
+const NEXT: usize = 20;
+const ID: std::ops::Range<usize> = 24..32;
 /// The hash an empty password is kept as.
 const NO_PASSWORD: [u8; 16] = [
     0x31, 0xD6, 0xCF, 0xE0, 0xD1, 0x6A, 0xE9, 0x31, 0xB7, 0x3C, 0x59, 0xD7, 0xE0, 0xC0, 0x89, 0xC0,
@@ -94,8 +97,12 @@ impl Keys {
             return decrypt_message(header, body, &keys.encryption_key, cipher)
                 .expect("a message under the session's key");
         }
-        if self.derived.is_none() {
-            self.transcript.update(&message);
+        match &self.derived {
+            None => self.transcript.update(&message),
+            Some(keys) => {
+                let (_, signing, _) = self.agreed.expect("a dialect");
+                assert_signed(&message, keys, signing);
+            }
         }
         message
     }
@@ -132,6 +139,25 @@ impl Keys {
             }
         }
         message
+    }
+}
+
+/// Checks the client's signature on each request of a message in the clear.
+fn assert_signed(message: &[u8], keys: &DerivedKeys, signing: SigningAlgorithm) {
+    let mut rest = message;
+    loop {
+        let number = |at: usize| u32::from_le_bytes(rest[at..at + 4].try_into().unwrap());
+        assert_ne!(number(FLAGS.start) & SIGNED, 0, "a request is not signed");
+        let next = number(NEXT) as usize;
+        let id = u64::from_le_bytes(rest[ID].try_into().unwrap());
+        let (request, after) = rest.split_at(if next == 0 { rest.len() } else { next });
+        let mut again = request.to_vec();
+        sign_message(&mut again, &keys.signing_key, signing, id, false).expect("a key");
+        assert!(again == request, "a request does not match its signature");
+        if next == 0 {
+            return;
+        }
+        rest = after;
     }
 }
 

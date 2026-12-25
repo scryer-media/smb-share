@@ -78,9 +78,9 @@ async fn sign_in(
     credentials: &Credentials,
     options: ConnectOptions,
 ) -> Result<SignedIn, ShareError> {
-    let stream = dial.dial(target).await.map_err(ShareError::Dial)?;
+    let halves = dial.dial_halves(target).await.map_err(ShareError::Dial)?;
     let cap = framing::frame_cap(options.max_frame_bytes);
-    let (sender, receiver, fault, answer) = framing::split(stream, cap);
+    let (sender, receiver, fault, answer) = framing::over(halves, cap);
     let mut conn =
         Connection::from_transport(Box::new(sender), Box::new(receiver), target.host.clone());
     // A compressed reply could unpack to more than the frame cap allows.
@@ -373,8 +373,9 @@ mod tests {
     use smb2::types::status::NtStatus;
     use tokio::time::timeout;
 
-    use super::scripted::{Script, Server, connecting, connecting_twice, dialled, target};
+    use super::scripted::{self, Script, Server, connecting, connecting_twice, dialled, target};
     use super::*;
+    use crate::dial::{DialRefused, Halves, Stream};
 
     const REQUIRED: ConnectOptions = ConnectOptions {
         require_encryption: true,
@@ -703,5 +704,50 @@ mod tests {
             .await;
             assert_eq!(refused.err(), Some(expected));
         }
+    }
+
+    /// A dialler that has halves of its own to give.
+    struct Apart(scripted::Near);
+
+    #[async_trait::async_trait]
+    impl ShareDial for Apart {
+        async fn dial(&self, _: &ShareTarget) -> Result<Box<dyn Stream>, DialRefused> {
+            panic!("asked for the stream in one piece");
+        }
+
+        async fn dial_halves(&self, target: &ShareTarget) -> Result<Halves, DialRefused> {
+            self.0.dial(target).await.map(Halves::of)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dialler_is_asked_for_halves() {
+        let script = slow_signing();
+        let (near, mut server) = dialled(script.grant);
+        let (near, target) = (Apart(near), target());
+        let credentials = Credentials::new(script.user, "", "");
+        let connecting = connect(&near, &target, &credentials, ConnectOptions::default());
+        let (engine, ()) =
+            within(async { tokio::join!(connecting, server.open_share(script)) }).await;
+        assert!(engine.expect("the share opens").capabilities.encrypted);
+    }
+
+    /// Whoever only has a stream to give is told why it gives none.
+    #[tokio::test]
+    async fn a_dial_that_is_refused_is_refused_with_halves_too() {
+        struct Refuses;
+        #[async_trait::async_trait]
+        impl ShareDial for Refuses {
+            async fn dial(&self, _: &ShareTarget) -> Result<Box<dyn Stream>, DialRefused> {
+                Err(DialRefused::RouteDown)
+            }
+        }
+        let credentials = Credentials::new("user", "", "");
+        let options = ConnectOptions::default();
+        let refused = connect(&Refuses, &target(), &credentials, options).await;
+        assert_eq!(
+            refused.err(),
+            Some(ShareError::Dial(DialRefused::RouteDown))
+        );
     }
 }

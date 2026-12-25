@@ -12,7 +12,7 @@
 //! | `upload` | path, length, bytes a write, `size` or `readback` |
 //! | `sessions-read` | folder, files, bytes a read, sessions |
 //! | `sessions-upload` | folder, files, bytes a file, bytes a write, sessions |
-//! | `work-write` | path, length, bytes a write, writers |
+//! | `work-write` | path, length, bytes a write, writers, and where each write's bytes come from if not from one buffer for all: a new one that is `lent` or `given` |
 //! | `stat` | path, times, at once |
 //! | `list` | path |
 //! | `small` | new folder, files, bytes a file, at once |
@@ -48,11 +48,12 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use smb_share::{
-    ConnectOptions, Credentials, DialRefused, NamePolicy, ReadAhead, ReadHandle, Share, ShareDial,
-    SharePath, ShareTarget, SlowSigning, Stream, UploadOptions, Verify, WorkOpen,
+    ConnectOptions, Credentials, DialRefused, Halves, NamePolicy, ReadAhead, ReadHandle, Share,
+    ShareDial, SharePath, ShareTarget, SlowSigning, Stream, UploadOptions, Verify, WorkOpen,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 /// What is asked of the connection.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,14 +186,19 @@ impl Frames {
     }
 }
 
-struct Counted {
-    stream: TcpStream,
+struct CountedRead {
+    stream: OwnedReadHalf,
     counts: Arc<Counts>,
-    out: Frames,
     back: Frames,
 }
 
-impl AsyncRead for Counted {
+struct CountedWrite {
+    stream: OwnedWriteHalf,
+    counts: Arc<Counts>,
+    out: Frames,
+}
+
+impl AsyncRead for CountedRead {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -224,7 +230,7 @@ impl AsyncRead for Counted {
     }
 }
 
-impl Counted {
+impl CountedWrite {
     /// Counts one write that took the first `count` bytes of `bufs`.
     fn wrote(&mut self, bufs: &[IoSlice<'_>], count: usize) {
         let Self { counts, out, .. } = self;
@@ -257,7 +263,7 @@ impl Counted {
     }
 }
 
-impl AsyncWrite for Counted {
+impl AsyncWrite for CountedWrite {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -302,17 +308,29 @@ struct Dialer {
 
 #[async_trait]
 impl ShareDial for Dialer {
-    async fn dial(&self, _target: &ShareTarget) -> Result<Box<dyn Stream>, DialRefused> {
+    async fn dial(&self, target: &ShareTarget) -> Result<Box<dyn Stream>, DialRefused> {
+        let Halves { read, write } = self.dial_halves(target).await?;
+        Ok(Box::new(tokio::io::join(read, write)))
+    }
+
+    async fn dial_halves(&self, _target: &ShareTarget) -> Result<Halves, DialRefused> {
         let stream = TcpStream::connect(self.to)
             .await
             .map_err(|_| DialRefused::Unreachable)?;
         stream.set_nodelay(true).unwrap();
-        Ok(Box::new(Counted {
-            stream,
-            counts: Arc::clone(&self.counts),
-            out: Frames::default(),
-            back: Frames::default(),
-        }))
+        let (read, write) = stream.into_split();
+        Ok(Halves {
+            read: Box::new(CountedRead {
+                stream: read,
+                counts: Arc::clone(&self.counts),
+                back: Frames::default(),
+            }),
+            write: Box::new(CountedWrite {
+                stream: write,
+                counts: Arc::clone(&self.counts),
+                out: Frames::default(),
+            }),
+        })
     }
 }
 
@@ -681,7 +699,17 @@ async fn sessions_upload(
     .await;
 }
 
-async fn work_write(rig: &Rig, to: &str, length: u64, piece: usize, writers: u64) {
+/// Where the bytes of a write to a work file come from.
+#[derive(Clone, Copy, Debug)]
+enum Buffer {
+    /// One buffer, lent to every write.
+    Shared,
+    /// A new one for each write, as when one is filled from a download.
+    Lent,
+    Given,
+}
+
+async fn work_write(rig: &Rig, to: &str, length: u64, piece: usize, writers: u64, buffer: Buffer) {
     let share = rig.connect().await;
     let file = Arc::new(
         share
@@ -691,15 +719,19 @@ async fn work_write(rig: &Rig, to: &str, length: u64, piece: usize, writers: u64
     );
     let bytes = Arc::new(noise(piece));
     let pieces = length / piece as u64;
-    let name = format!("work-write piece={piece} writers={writers}");
+    let name = format!("work-write piece={piece} writers={writers} buffer={buffer:?}");
     rig.measure(&name, pieces, async {
         let shared = Arc::clone(&file);
         each(pieces, writers, move |number| {
             let (file, bytes) = (Arc::clone(&shared), Arc::clone(&bytes));
             async move {
-                file.write_at(number * bytes.len() as u64, &bytes)
-                    .await
-                    .unwrap()
+                let at = number * bytes.len() as u64;
+                match buffer {
+                    Buffer::Shared => file.write_at(at, &bytes).await,
+                    Buffer::Lent => file.write_at(at, &bytes.to_vec()).await,
+                    Buffer::Given => file.write_vec_at(at, bytes.to_vec()).await,
+                }
+                .unwrap()
             }
         })
         .await;
@@ -855,7 +887,14 @@ async fn run(case: &str, rig: &Rig, arguments: &[String]) {
             sessions_upload(rig, text(0), number(1), number(2), piece, number(4)).await;
         }
         "work-write" => {
-            work_write(rig, text(0), number(1), small_number(2) as usize, number(3)).await;
+            let buffer = match arguments.get(4).map(String::as_str) {
+                None => Buffer::Shared,
+                Some("lent") => Buffer::Lent,
+                Some("given") => Buffer::Given,
+                Some(other) => panic!("no such buffer: {other}"),
+            };
+            let piece = small_number(2) as usize;
+            work_write(rig, text(0), number(1), piece, number(3), buffer).await;
         }
         "stat" => stat(rig, text(0), number(1), number(2)).await,
         "list" => list(rig, text(0)).await,

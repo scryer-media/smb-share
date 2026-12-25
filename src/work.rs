@@ -85,12 +85,34 @@ impl WorkHandle {
     /// written until the next [`flush`](Self::flush), [`set_len`](Self::set_len)
     /// or `write_at` over it answers.
     pub async fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), ShareError> {
-        let end = offset.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-        within(end)?;
-        if bytes.is_empty() {
-            return Ok(());
+        if let Some(writing) = self.begin(offset, bytes.len()).await? {
+            self.file.write_at(offset, bytes).await?;
+            writing.done();
         }
-        // Unknown again when this is dropped or fails.
+        Ok(())
+    }
+
+    /// [`write_at`](Self::write_at) for a buffer the caller has no more use
+    /// for. The requests are made from the buffer itself and not from a copy
+    /// of it, and it is freed once the last of them is made.
+    ///
+    /// cancel: as `write_at`.
+    pub async fn write_vec_at(&self, offset: u64, bytes: Vec<u8>) -> Result<(), ShareError> {
+        if let Some(writing) = self.begin(offset, bytes.len()).await? {
+            self.file.write_vec_at(offset, bytes).await?;
+            writing.done();
+        }
+        Ok(())
+    }
+
+    /// Readies a write of `len` bytes, or answers that there is nothing to
+    /// write. The range is unknown when what it returns is dropped.
+    async fn begin(&self, offset: u64, len: usize) -> Result<Option<Writing<'_>>, ShareError> {
+        let end = offset.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+        within(end)?;
+        if len == 0 {
+            return Ok(None);
+        }
         let writing = Writing {
             handle: self,
             range: offset..end,
@@ -100,9 +122,7 @@ impl WorkHandle {
         if stale {
             self.file.settle().await;
         }
-        self.file.write_at(offset, bytes).await?;
-        writing.done();
-        Ok(())
+        Ok(Some(writing))
     }
 
     /// The ranges in which a write was dropped or failed, in order, less what

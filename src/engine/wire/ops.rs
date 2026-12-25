@@ -1665,4 +1665,76 @@ mod tests {
         assert_eq!(name_buffer("a\\\u{E9}", true), expected);
         assert_eq!(name_buffer("", false), vec![0; 20]);
     }
+
+    /// The scripted server checks each signature and tag.
+    #[tokio::test]
+    async fn an_upload_sends_the_bytes_it_was_given_however_they_come() {
+        use smb2::msg::negotiate::{CIPHER_AES_128_GCM, SIGNING_AES_CMAC, SIGNING_AES_GMAC};
+        const PART: usize = super::super::scripted::MAX_TRANSFER as usize;
+        let keyed = Script {
+            user: "user",
+            session: smb2::msg::session_setup::SessionFlags(0),
+            signing: Some(SIGNING_AES_CMAC),
+            ..Script::default()
+        };
+        for script in [
+            Script::default(),
+            keyed,
+            Script {
+                signing: Some(SIGNING_AES_GMAC),
+                ..keyed
+            },
+            Script {
+                cipher: Some(CIPHER_AES_128_GCM),
+                ..keyed
+            },
+        ] {
+            let (engine, mut server) = connected(script).await;
+            let name = path("a");
+            for len in [
+                1,
+                PART - 1,
+                PART,
+                PART + 1,
+                2 * PART - 1,
+                2 * PART,
+                2 * PART + 1,
+            ] {
+                let bytes: Vec<u8> = (0_u8..=250).cycle().take(len).collect();
+                for piece in [PART / 3, PART, 3 * PART] {
+                    let (opened, ()) =
+                        tokio::join!(engine.create_exclusive(&name), made(&mut server, 7));
+                    let mut file = opened.unwrap();
+                    let sending = async {
+                        // One buffer for every write, as a caller has it.
+                        let mut buffer = Vec::new();
+                        for part in bytes.chunks(piece) {
+                            buffer.clear();
+                            buffer.extend_from_slice(part);
+                            file.write(&buffer).await?;
+                            buffer.fill(0xFF);
+                        }
+                        file.finish().await
+                    };
+                    let serving = async {
+                        let mut found = vec![0; len];
+                        let mut left = len;
+                        while left > 0 {
+                            let (request, offset, data) = server.write().await;
+                            let at = usize::try_from(offset).unwrap();
+                            found[at..at + data.len()].copy_from_slice(&data);
+                            left -= data.len();
+                            server.wrote(&request, data.len() as u32).await;
+                        }
+                        flushed(&mut server).await;
+                        assert_eq!(server.closed().await, OPEN);
+                        found
+                    };
+                    let (sent, found) = tokio::join!(sending, serving);
+                    assert_eq!(sent, Ok(len as u64));
+                    assert!(found == bytes, "{len} bytes, {piece} at a time");
+                }
+            }
+        }
+    }
 }

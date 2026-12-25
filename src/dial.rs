@@ -10,6 +10,28 @@ pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
+/// The two directions of one connection, each used on its own.
+///
+/// The crate reads and writes at the same time, from different tasks. When the
+/// connection ends it lets go of both halves, `write` maybe a little earlier.
+pub struct Halves {
+    pub read: Box<dyn AsyncRead + Send + Unpin>,
+    pub write: Box<dyn AsyncWrite + Send + Unpin>,
+}
+
+impl Halves {
+    /// Two halves that share one stream. Only one of them is in the stream at
+    /// a time, so while it takes or brings bytes the other waits. It does not
+    /// wait while the stream has nothing to read or no room.
+    pub fn of(stream: Box<dyn Stream>) -> Self {
+        let (read, write) = tokio::io::split(stream);
+        Self {
+            read: Box::new(read),
+            write: Box::new(write),
+        }
+    }
+}
+
 /// Opens the one connection a [`Share`](crate::Share) runs on. The crate has
 /// no other way to reach the network.
 ///
@@ -31,6 +53,19 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 #[async_trait]
 pub trait ShareDial: Send + Sync + 'static {
     async fn dial(&self, target: &ShareTarget) -> Result<Box<dyn Stream>, DialRefused>;
+
+    /// Opens the connection as two halves. This is what the crate calls. As it
+    /// stands it calls [`dial`](Self::dial) and shares the stream between two
+    /// [`Halves`].
+    ///
+    /// A dialler whose stream comes apart into halves that need nothing from
+    /// each other, as a TCP socket's do with `into_split`, does well to give
+    /// those: a read that is copying bytes then never holds up a write, nor
+    /// the other way round. What is said of the stream above goes for each
+    /// half.
+    async fn dial_halves(&self, target: &ShareTarget) -> Result<Halves, DialRefused> {
+        self.dial(target).await.map(Halves::of)
+    }
 }
 
 /// Why the dialer gave no stream.

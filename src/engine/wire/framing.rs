@@ -13,9 +13,11 @@ use smb2::pack::{ReadCursor, Unpack};
 use smb2::transport::{ReceiveProgress, SendProgress, TransportReceive, TransportSend};
 use smb2::types::Command;
 use smb2::types::status::NtStatus;
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 
+use crate::dial::Halves;
+#[cfg(test)]
 use crate::dial::Stream;
 
 /// The most the header's 24-bit length can say.
@@ -115,7 +117,7 @@ fn accepted(message: &[u8]) -> Option<SessionFlags> {
 }
 
 pub(super) struct FrameSender {
-    stream: Mutex<WriteHalf<Box<dyn Stream>>>,
+    stream: Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
     cap: u32,
     /// [`PIECE`], except in tests of what other systems do.
     piece: usize,
@@ -123,7 +125,7 @@ pub(super) struct FrameSender {
 }
 
 pub(super) struct FrameReceiver {
-    stream: Mutex<ReadHalf<Box<dyn Stream>>>,
+    stream: Mutex<Box<dyn AsyncRead + Send + Unpin>>,
     cap: u32,
     fault: FrameFault,
     answer: SessionAnswer,
@@ -146,11 +148,19 @@ impl Drop for Arriving<'_> {
     }
 }
 
-pub(super) fn split(
+#[cfg(test)]
+fn split(
     stream: Box<dyn Stream>,
     cap: u32,
 ) -> (FrameSender, FrameReceiver, FrameFault, SessionAnswer) {
-    let (read, write) = tokio::io::split(stream);
+    over(Halves::of(stream), cap)
+}
+
+pub(super) fn over(
+    halves: Halves,
+    cap: u32,
+) -> (FrameSender, FrameReceiver, FrameFault, SessionAnswer) {
+    let Halves { read, write } = halves;
     let fault = FrameFault::default();
     let answer = SessionAnswer::default();
     let sender = FrameSender {
@@ -211,7 +221,7 @@ impl FrameSender {
     /// ends the connection.
     async fn write(
         &self,
-        stream: &mut WriteHalf<Box<dyn Stream>>,
+        stream: &mut (dyn AsyncWrite + Send + Unpin),
         header: [u8; HEADER],
         message: &[u8],
     ) -> Result<()> {
@@ -259,7 +269,7 @@ impl TransportSend for FrameSender {
         let header = header(data.len(), self.cap)
             .ok_or_else(|| Error::invalid_data("the request is over the frame cap"))?;
         let mut stream = self.stream.lock().await;
-        self.write(&mut stream, header, data).await?;
+        self.write(&mut **stream, header, data).await?;
         stream.flush().await.map_err(|_| Error::Disconnected)
     }
 
@@ -311,7 +321,7 @@ mod tests {
     use std::sync::Mutex as StdMutex;
     use std::task::{Context, Poll};
 
-    use tokio::io::{AsyncRead, ReadBuf};
+    use tokio::io::ReadBuf;
 
     use super::*;
     use crate::engine::wire::convert::error;
@@ -758,5 +768,138 @@ mod tests {
         assert_eq!(frame_cap(2 * LEAST_CAP), 2 * LEAST_CAP);
         assert_eq!(frame_cap(16 * 1024 * 1024), HEADER_LIMIT);
         assert_eq!(frame_cap(u32::MAX), HEADER_LIMIT);
+    }
+
+    /// Why a slow link shows far more writes than messages: each write is
+    /// offered all that is left, and the stream says how much of it it took.
+    #[tokio::test]
+    async fn the_room_in_the_stream_decides_how_many_writes_a_message_takes() {
+        const ROOM: usize = 40 * KIB;
+        let size = 512 * KIB + 112;
+        let writes = sent(&message(size), &[ROOM], [true, true], usize::MAX).await;
+        assert_eq!(writes.len(), (HEADER + size).div_ceil(ROOM));
+        let mut left = HEADER + size;
+        for (offered, taken) in writes {
+            assert_eq!((offered, taken), (left, left.min(ROOM)));
+            left -= taken;
+        }
+        assert_eq!(left, 0);
+    }
+
+    /// The failure bound of the tests that hold a thread.
+    const LONG: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Half a stream whose first call holds its thread until it is let go, as
+    /// one that copies a lot does.
+    struct Held {
+        entered: std::sync::mpsc::Sender<()>,
+        go: std::sync::mpsc::Receiver<()>,
+        held: bool,
+    }
+
+    impl Held {
+        /// The half, what says that a call is in it, and what lets it go.
+        fn new() -> (
+            Self,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (entered, is_in) = std::sync::mpsc::channel();
+            let (let_go, go) = std::sync::mpsc::channel();
+            let held = Self {
+                entered,
+                go,
+                held: false,
+            };
+            (held, is_in, let_go)
+        }
+
+        fn hold(&mut self) {
+            if !std::mem::replace(&mut self.held, true) {
+                self.entered.send(()).unwrap();
+                self.go.recv_timeout(LONG).expect("the other half is done");
+            }
+        }
+    }
+
+    impl AsyncRead for Held {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.hold();
+            // A message of no bytes.
+            buf.put_slice(&[0; HEADER]);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Held {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.hold();
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Runs a call to its end on a thread of its own.
+    fn alone<T: Send + 'static>(
+        call: impl Future<Output = T> + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<T> {
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            // Nobody listens any more once the test has failed.
+            let _ = done.send(runtime.block_on(call));
+        });
+        answer
+    }
+
+    #[test]
+    fn a_read_that_takes_its_time_does_not_hold_up_a_write() {
+        let (read, is_in, let_go) = Held::new();
+        let halves = Halves {
+            read: Box::new(read),
+            write: Box::new(tokio::io::sink()),
+        };
+        let (sender, receiver, _, _) = over(halves, CAP);
+        let received = alone(async move { receiver.receive().await });
+        is_in.recv_timeout(LONG).expect("the read is under way");
+        let sent = alone(async move { sender.send(&message(600 * KIB)).await });
+        // The read is still in the stream, and stays until this has ended.
+        sent.recv_timeout(LONG).expect("the write ends").unwrap();
+        let_go.send(()).unwrap();
+        assert!(received.recv_timeout(LONG).unwrap().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_write_that_takes_its_time_does_not_hold_up_a_read() {
+        let (write, is_in, let_go) = Held::new();
+        let halves = Halves {
+            read: Box::new(&[0, 0, 0, 3, 1, 2, 3][..]),
+            write: Box::new(write),
+        };
+        let (sender, receiver, _, _) = over(halves, CAP);
+        let sent = alone(async move { sender.send(&message(600 * KIB)).await });
+        is_in.recv_timeout(LONG).expect("the write is under way");
+        let received = alone(async move { receiver.receive().await });
+        let message = received.recv_timeout(LONG).expect("the read ends");
+        assert_eq!(message.unwrap(), [1, 2, 3]);
+        let_go.send(()).unwrap();
+        sent.recv_timeout(LONG).unwrap().unwrap();
     }
 }
