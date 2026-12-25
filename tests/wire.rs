@@ -735,7 +735,12 @@ async fn encryption_is_had_or_refused() {
 async fn guests_are_let_in_or_refused() {
     for (user, sign_in) in [("Guest", SignIn::Guest), ("", SignIn::Anonymous)] {
         let connect = async |encrypt| {
-            connect_as("public", Credentials::new(user, "", ""), options(encrypt)).await
+            connect_as(
+                "public",
+                Credentials::without_password(user),
+                options(encrypt),
+            )
+            .await
         };
         let answer = connect(false).await;
         if !guests() {
@@ -783,7 +788,7 @@ async fn a_connection_that_cannot_be_made_says_why() {
     assert_eq!(
         connect(
             &main_share(),
-            Credentials::new(user(), "not the password", "")
+            Credentials::new(user(), password().repeat(2), "")
         )
         .await
         .err(),

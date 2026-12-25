@@ -417,7 +417,7 @@ mod tests {
             // scripted server needs no key.
             let dialect = WireDialect::Smb2_1;
             let (near, mut server) = dialled(Script::default().grant);
-            let credentials = Credentials::new(user, "", "");
+            let credentials = Credentials::without_password(user);
             let options = ConnectOptions::default();
             let (target, flags) = (target(), SessionFlags(flags));
             let (signed_in, ()) =
@@ -725,7 +725,7 @@ mod tests {
         let script = slow_signing();
         let (near, mut server) = dialled(script.grant);
         let (near, target) = (Apart(near), target());
-        let credentials = Credentials::new(script.user, "", "");
+        let credentials = Credentials::without_password(script.user);
         let connecting = connect(&near, &target, &credentials, ConnectOptions::default());
         let (engine, ()) =
             within(async { tokio::join!(connecting, server.open_share(script)) }).await;
@@ -742,7 +742,7 @@ mod tests {
                 Err(DialRefused::RouteDown)
             }
         }
-        let credentials = Credentials::new("user", "", "");
+        let credentials = Credentials::without_password("user");
         let options = ConnectOptions::default();
         let refused = connect(&Refuses, &target(), &credentials, options).await;
         assert_eq!(

@@ -353,7 +353,7 @@ impl Rig {
             counts: Arc::clone(&self.counts),
         };
         let (share, user) = match self.protection {
-            Protect::Guest => ("public", Credentials::new("Guest", "", "")),
+            Protect::Guest => ("public", Credentials::without_password("Guest")),
             _ => (
                 "media",
                 Credentials::new(

@@ -157,7 +157,7 @@ async fn connecting_over(
     script: Script,
     options: ConnectOptions,
 ) -> Result<WireEngine, ShareError> {
-    let credentials = Credentials::new(script.user, "", "");
+    let credentials = Credentials::without_password(script.user);
     connect(&near, &target(), &credentials, options).await
 }
 
