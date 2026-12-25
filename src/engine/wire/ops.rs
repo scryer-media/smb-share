@@ -38,6 +38,9 @@ const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 pub(super) const SHARE_ALL: u32 =
     ShareAccess::FILE_SHARE_READ | ShareAccess::FILE_SHARE_WRITE | ShareAccess::FILE_SHARE_DELETE;
+/// The longest path a request can carry, in UTF-16 units: an open gives its
+/// length in bytes, in 16 bits.
+const MAX_PATH_UNITS: usize = 0x7FFF;
 /// FileInternalInformation
 const INTERNAL_INFORMATION: u8 = 6;
 /// FileFsVolumeInformation
@@ -95,6 +98,17 @@ impl WireEngine {
         } else {
             encoded
         }
+    }
+
+    /// Refuses a path that no request can carry. An open would carry a part of
+    /// it, and a longer one still would end the connection.
+    fn fits(&self, path: &SharePath) -> Result<(), ShareError> {
+        let name = self.wire_path(path);
+        // A unit takes a byte or more, so a short text needs no counting.
+        if name.len() > MAX_PATH_UNITS && name.encode_utf16().count() > MAX_PATH_UNITS {
+            return Err(ShareError::NameInvalid(NameRefused::PathTooLong));
+        }
+        Ok(())
     }
 
     async fn info(&mut self, path: &str) -> Result<smb2::FileInfo, ShareError> {
@@ -271,16 +285,13 @@ impl WireEngine {
         refused
     }
 
-    /// Creates an empty file and closes it, in one round trip. Returns which
-    /// file it is, when the server says.
-    async fn create_empty(
-        &mut self,
-        path: &SharePath,
-    ) -> Result<Option<smb2::FileIdentity>, ShareError> {
-        // The access the writer asks for next. Without it a server can answer
-        // that a new name is not found on a share that may not be written.
+    /// Creates a file for an upload, which writes through the handle that
+    /// created it: into that very file, whatever has the name later. Asks
+    /// which file it is in the same round trip.
+    async fn create_for_upload(self, path: &SharePath) -> Result<WireWrite, ShareError> {
         let access = FileAccessMask::FILE_WRITE_DATA | FileAccessMask::FILE_WRITE_ATTRIBUTES;
-        let open = self.request_itself(path, access, SHARE_ALL, CreateDisposition::FileCreate);
+        // Nobody else opens the file for its bytes before it is closed.
+        let open = self.request_itself(path, access, 0, CreateDisposition::FileCreate);
         let ask = |info_type, file_info_class, output_buffer_length| QueryInfoRequest {
             info_type,
             file_info_class,
@@ -293,10 +304,6 @@ impl WireEngine {
         let number = ask(InfoType::File, INTERNAL_INFORMATION, 8);
         // The volume's label comes after what is read of it.
         let volume = ask(InfoType::Filesystem, VOLUME_INFORMATION, 128);
-        let close = CloseRequest {
-            flags: 0,
-            file_id: FileId::SENTINEL,
-        };
         let tree = Some(self.tree.tree_id);
         let sent = self
             .conn
@@ -304,30 +311,26 @@ impl WireEngine {
                 CompoundOp::new(Command::Create, &open, tree),
                 CompoundOp::new(Command::QueryInfo, &number, tree),
                 CompoundOp::new(Command::QueryInfo, &volume, tree),
-                CompoundOp::new(Command::Close, &close, tree),
             ])
             .await
             .map_err(|error| self.cause(error))?;
         let mut answers = sent.into_iter();
-        let (Some(opened), Some(number), Some(volume), Some(closed)) = (
-            answers.next(),
-            answers.next(),
-            answers.next(),
-            answers.next(),
-        ) else {
+        let (Some(opened), Some(number), Some(volume)) =
+            (answers.next(), answers.next(), answers.next())
+        else {
             return Err(ShareError::Malformed);
         };
         let opened = opened.map_err(|error| self.cause(error))?;
         if opened.header.status != NtStatus::SUCCESS {
             let refused = convert::status(Command::Create, opened.header.status);
-            return Err(self.clone().link_or(path, refused).await);
+            return Err(self.link_or(path, refused).await);
         }
-        let is_closed = closed.is_ok_and(|closed| closed.header.status == NtStatus::SUCCESS);
-        if !is_closed && let Ok(opened) = CreateResponse::unpack(&mut ReadCursor::new(&opened.body))
-        {
-            // A refused question took the close down with it.
-            let _ = self.tree.close_handle(&mut self.conn, opened.file_id).await;
-        }
+        let opened = CreateResponse::unpack(&mut ReadCursor::new(&opened.body))
+            .map_err(|error| self.cause(error))?;
+        // From here on the writer closes the file, also when it is dropped.
+        let file = self
+            .tree
+            .file_writer_from_handle(self.conn.clone(), opened.file_id, 0);
         let told = |answer: Result<Frame, smb2::Error>| {
             let answer = answer.ok()?;
             if answer.header.status != NtStatus::SUCCESS {
@@ -337,50 +340,16 @@ impl WireEngine {
                 .ok()
                 .map(|answer| answer.output_buffer)
         };
-        Ok(told(number)
+        // A server that does not say has the file written all the same.
+        let identity = told(number)
             .zip(told(volume))
-            .and_then(|(number, volume)| identity(&number, &volume)))
-    }
-
-    /// Creates a file and opens it for an upload.
-    ///
-    /// The library's writer opens by name, and has no way to ask for a link
-    /// itself. So the file is created first, by a request that has, and the
-    /// writer is held to that very file: it closes any other without having
-    /// written to it.
-    async fn create_for_upload(&mut self, path: &SharePath) -> Result<FileWriter, ShareError> {
-        let identity = self.create_empty(path).await?;
-        let name = path.to_string();
-        let opened = if identity.is_some() {
-            let start = WriteCheckpoint::new(0, identity);
-            self.tree
-                .resume_file_writer(self.conn.clone(), &name, &start)
-                .await
-        } else {
-            // Nothing could tell the writer's file from another. It creates
-            // one itself, where a moment ago there was no link.
-            self.tree
-                .delete_file(&mut self.conn, &name)
-                .await
-                .map_err(|error| self.cause(error))?;
-            self.tree
-                .create_file_writer_exclusive(self.conn.clone(), &name)
-                .await
-        };
-        match opened.map_err(|error| self.cause(error)) {
-            Ok(file) => Ok(self.within_frames(file)),
-            // The name went to someone else in between, or to nobody.
-            Err(ShareError::ResumeRefused(ResumeRefusal::Replaced)) => {
-                Err(ShareError::AlreadyExists)
-            }
-            Err(ShareError::ResumeRefused(ResumeRefusal::Missing)) => Err(ShareError::NotFound),
-            Err(error) => {
-                if identity.is_some() {
-                    let _ = self.tree.delete_file(&mut self.conn, &name).await;
-                }
-                Err(error)
-            }
-        }
+            .and_then(|(number, volume)| identity(&number, &volume));
+        Ok(WireWrite {
+            file: self.within_frames(file),
+            engine: self,
+            base: 0,
+            identity,
+        })
     }
 
     /// Whether anyone has the file open: an open that shares nothing is refused
@@ -487,6 +456,7 @@ impl Engine for WireEngine {
     }
 
     async fn stat(&self, path: &SharePath) -> Result<Entry, ShareError> {
+        self.fits(path)?;
         let name = path
             .file_name()
             .ok_or(ShareError::NameInvalid(NameRefused::Empty))?
@@ -500,10 +470,15 @@ impl Engine for WireEngine {
     }
 
     async fn list_start(&self, dir: &SharePath) -> Result<ListCursor, ShareError> {
+        self.fits(dir)?;
         let dir = dir.to_string();
         self.run(|on| async move {
             let volume = on.volume().await?;
-            let options = ListOptions::new().index_numbers(true);
+            // An answer that does not fit a frame would end the connection.
+            let largest = on.largest_reply.min(ListOptions::DEFAULT_MAX_QUERY_SIZE);
+            let options = ListOptions::new()
+                .index_numbers(true)
+                .max_query_size(largest);
             let reader = on
                 .tree
                 .open_directory_reader_with(on.conn.clone(), &dir, options)
@@ -524,6 +499,7 @@ impl Engine for WireEngine {
     }
 
     async fn create_dir(&self, path: &SharePath) -> Result<(), ShareError> {
+        self.fits(path)?;
         let path = named(path, ShareError::AlreadyExists)?;
         self.run(|mut on| async move {
             let made = on.tree.create_directory(&mut on.conn, &path).await;
@@ -533,6 +509,7 @@ impl Engine for WireEngine {
     }
 
     async fn remove_file(&self, path: &SharePath) -> Result<(), ShareError> {
+        self.fits(path)?;
         let path = named(path, ShareError::IsADirectory)?;
         self.run(|mut on| async move {
             let removed = on.tree.delete_file(&mut on.conn, &path).await;
@@ -542,6 +519,7 @@ impl Engine for WireEngine {
     }
 
     async fn remove_empty_dir(&self, path: &SharePath) -> Result<(), ShareError> {
+        self.fits(path)?;
         let path = named(path, ShareError::AccessDenied)?;
         self.run(|mut on| async move {
             let removed = on.tree.delete_directory(&mut on.conn, &path).await;
@@ -551,6 +529,7 @@ impl Engine for WireEngine {
     }
 
     async fn remove_link(&self, path: &SharePath) -> Result<(), ShareError> {
+        self.fits(path)?;
         let path = named(path, ShareError::AccessDenied)?;
         self.run(|mut on| async move {
             let removed = on.tree.delete_link(&mut on.conn, &path).await;
@@ -560,6 +539,8 @@ impl Engine for WireEngine {
     }
 
     async fn rename_no_replace(&self, from: &SharePath, to: &SharePath) -> Result<(), ShareError> {
+        self.fits(from)?;
+        self.fits(to)?;
         let from = named(from, ShareError::AccessDenied)?;
         let to = named(to, ShareError::AlreadyExists)?;
         self.run(|mut on| async move {
@@ -570,6 +551,8 @@ impl Engine for WireEngine {
     }
 
     async fn rename_replace(&self, from: &SharePath, to: &SharePath) -> Result<(), ShareError> {
+        self.fits(from)?;
+        self.fits(to)?;
         named(from, ShareError::IsADirectory)?;
         named(to, ShareError::IsADirectory)?;
         let (from, to) = (from.clone(), to.clone());
@@ -578,6 +561,8 @@ impl Engine for WireEngine {
     }
 
     async fn hard_link(&self, from: &SharePath, to: &SharePath) -> Result<(), ShareError> {
+        self.fits(from)?;
+        self.fits(to)?;
         named(from, ShareError::IsADirectory)?;
         named(to, ShareError::AlreadyExists)?;
         let (from, to) = (from.clone(), to.clone());
@@ -586,6 +571,8 @@ impl Engine for WireEngine {
     }
 
     async fn server_copy(&self, from: &SharePath, to: &SharePath) -> Result<u64, ShareError> {
+        self.fits(from)?;
+        self.fits(to)?;
         named(from, ShareError::IsADirectory)?;
         named(to, ShareError::AlreadyExists)?;
         let (from, to) = (from.clone(), to.clone());
@@ -598,6 +585,8 @@ impl Engine for WireEngine {
         from: &SharePath,
         to: &SharePath,
     ) -> Result<Box<dyn EngineCopy>, ShareError> {
+        self.fits(from)?;
+        self.fits(to)?;
         named(from, ShareError::IsADirectory)?;
         named(to, ShareError::AlreadyExists)?;
         let (from, to) = (from.clone(), to.clone());
@@ -608,6 +597,7 @@ impl Engine for WireEngine {
     }
 
     async fn set_modified(&self, path: &SharePath, at: SystemTime) -> Result<(), ShareError> {
+        self.fits(path)?;
         let path = path.to_string();
         let times = FileTimes::new().set_modified(streams::file_time(at));
         self.run(move |mut on| async move {
@@ -618,12 +608,14 @@ impl Engine for WireEngine {
     }
 
     async fn set_read_only(&self, path: &SharePath, read_only: bool) -> Result<(), ShareError> {
+        self.fits(path)?;
         let path = path.to_string();
         self.run(move |mut on| async move { on.mark_read_only(&path, read_only).await })
             .await
     }
 
     async fn open_read(&self, path: &SharePath) -> Result<Box<dyn EngineRead>, ShareError> {
+        self.fits(path)?;
         named(path, ShareError::IsADirectory)?;
         let path = path.clone();
         self.run(|on| async move {
@@ -641,20 +633,18 @@ impl Engine for WireEngine {
     }
 
     async fn create_exclusive(&self, path: &SharePath) -> Result<Box<dyn EngineWrite>, ShareError> {
+        self.fits(path)?;
         named(path, ShareError::AlreadyExists)?;
         let path = path.clone();
-        self.run(|mut on| async move {
+        self.run(|on| async move {
             let file = on.create_for_upload(&path).await?;
-            Ok(Box::new(WireWrite {
-                engine: on,
-                file,
-                base: 0,
-            }) as Box<dyn EngineWrite>)
+            Ok(Box::new(file) as Box<dyn EngineWrite>)
         })
         .await
     }
 
     async fn read_small(&self, path: &SharePath, cap: u32) -> Result<Vec<u8>, ShareError> {
+        self.fits(path)?;
         named(path, ShareError::IsADirectory)?;
         let name = path.clone();
         let read = self
@@ -667,6 +657,7 @@ impl Engine for WireEngine {
     }
 
     async fn write_small(&self, path: &SharePath, bytes: &[u8]) -> Result<(), ShareError> {
+        self.fits(path)?;
         named(path, ShareError::AlreadyExists)?;
         if !self.takes_whole(path, bytes.len()) {
             return write_by_steps(self, path, bytes).await;
@@ -687,6 +678,7 @@ impl Engine for WireEngine {
         at: u64,
         identity: FileIdentity,
     ) -> Result<Box<dyn EngineWrite>, ShareError> {
+        self.fits(path)?;
         let name = named(path, ShareError::IsADirectory)?;
         let path = path.clone();
         // SMB numbers volumes in 32 bits, so a larger number is another
@@ -723,6 +715,7 @@ impl Engine for WireEngine {
                 engine: on,
                 file,
                 base: at,
+                identity: None,
             }) as Box<dyn EngineWrite>)
         })
         .await
@@ -733,6 +726,7 @@ impl Engine for WireEngine {
         path: &SharePath,
         mode: WorkOpen,
     ) -> Result<Box<dyn EngineWork>, ShareError> {
+        self.fits(path)?;
         named(
             path,
             match mode {
@@ -764,11 +758,14 @@ impl Engine for WireEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::super::scripted::{CREATED, FILE, Script, Server, connected};
+    use super::super::scripted::{
+        CREATED, FILE, Script, Server, VOLUME, connected, connected_through, connecting,
+    };
     use super::*;
     use crate::engine::EntryKind;
     use crate::path::NamePolicy;
     use crate::remove::remove_dir_all;
+    use crate::share::ConnectOptions;
     use crate::work::WorkHandle;
 
     const READ_ONLY: u32 = 0x01;
@@ -821,23 +818,38 @@ mod tests {
         assert_eq!(asked.desired_access.bits() & writes, writes);
     }
 
-    /// Expects a new file to be made and closed in one message.
+    /// Expects a new file to be made as `OPEN`, and nothing else in the
+    /// message but which one it is.
     async fn made(server: &mut Server, number: u64) {
-        let asked = server.opened(FILE).await;
+        let asked = server.opened(OPEN).await;
         assert_eq!(asked.create_disposition, CreateDisposition::FileCreate);
         assert_eq!(asked.create_options, 0x0020_0040);
+        // Shared with nobody until it is closed.
+        assert_eq!(asked.share_access.0, 0);
         assert_writes(&asked);
         server.numbered(number).await;
-        assert_eq!(server.closed().await, FileId::SENTINEL);
+        assert!(!server.has_more());
     }
 
-    /// Expects the library's writer to open what is there now.
-    async fn written_to(server: &mut Server, number: u64) {
-        let asked = server.opened(OPEN).await;
-        assert_eq!(asked.create_disposition, CreateDisposition::FileOpen);
-        server.numbered(number).await;
-        let name = server.question(InfoType::File, 48).await;
-        server.refuse(&name, NtStatus::NOT_SUPPORTED).await;
+    /// Expects these bytes, a flush and the close, all for `OPEN`.
+    async fn finished(server: &mut Server, bytes: &[u8]) {
+        let (request, offset, data) = server.write().await;
+        let super::super::scripted::Asked::Write(asked) = &request.asked else {
+            panic!("not a write");
+        };
+        assert_eq!((asked.file_id, offset, data.as_slice()), (OPEN, 0, bytes));
+        server.wrote(&request, asked.data.len() as u32).await;
+        flushed(server).await;
+        assert_eq!(server.closed().await, OPEN);
+    }
+
+    async fn flushed(server: &mut Server) {
+        let request = server.next().await;
+        assert!(matches!(
+            request.asked,
+            super::super::scripted::Asked::Flush(OPEN)
+        ));
+        server.flushed(&request).await;
     }
 
     async fn refused(server: &mut Server, status: NtStatus) -> CreateRequest {
@@ -928,10 +940,8 @@ mod tests {
                 assert_eq!(asked.create_disposition, CreateDisposition::FileCreate);
                 assert_eq!(asked.create_options, 0x0020_0040);
                 // What came along with it in one message.
-                for _ in 0..3 {
-                    let with = server.next().await;
-                    server.refuse(&with, status).await;
-                }
+                assert!(server.has_more());
+                server.refuses_the_rest(status).await;
                 assert_eq!(server.stated(attributes).await, "a");
             });
             assert_eq!(opened.err(), Some(expected));
@@ -945,10 +955,7 @@ mod tests {
         let (opened, asked) = tokio::join!(engine.create_exclusive(&name), async {
             let asked = refused(&mut server, NtStatus::ACCESS_DENIED).await;
             // What came along with it in one message.
-            for _ in 0..3 {
-                let with = server.next().await;
-                server.refuse(&with, NtStatus::ACCESS_DENIED).await;
-            }
+            server.refuses_the_rest(NtStatus::ACCESS_DENIED).await;
             // Nothing has the name, so it is not a link's: a question with six
             // more in its message.
             let status = NtStatus::OBJECT_NAME_NOT_FOUND;
@@ -981,41 +988,194 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_upload_writes_to_the_file_it_made_and_to_no_other() {
+    async fn an_upload_writes_through_the_handle_that_made_the_file() {
         let (engine, mut server) = connected(Script::default()).await;
         let name = path("a");
-        let (opened, ()) = tokio::join!(engine.create_exclusive(&name), async {
-            made(&mut server, 7).await;
-            written_to(&mut server, 7).await;
-        });
-        let (dropped, id) = (opened.map(drop), server.closed().await);
-        assert_eq!((dropped, id), (Ok(()), OPEN));
-
-        // By now the name leads to something else.
-        let (opened, ()) = tokio::join!(engine.create_exclusive(&name), async {
-            made(&mut server, 7).await;
-            written_to(&mut server, 8).await;
-            assert_eq!(server.closed().await, OPEN);
-        });
-        assert_eq!(opened.err(), Some(ShareError::AlreadyExists));
+        // Also where the server does not say which file it is.
+        for (number, identity) in [
+            (
+                7,
+                Some(FileIdentity {
+                    volume: u64::from(VOLUME),
+                    file: 7,
+                }),
+            ),
+            (0, None),
+        ] {
+            let (opened, ()) =
+                tokio::join!(engine.create_exclusive(&name), made(&mut server, number));
+            let mut file = opened.unwrap();
+            // What a checkpoint needs to find the file again.
+            let (kept, ()) = tokio::join!(file.flush_durable(), flushed(&mut server));
+            assert_eq!(kept, Ok((0, identity)));
+            assert_eq!(file.write(b"bytes").await, Ok(()));
+            let (written, ()) = tokio::join!(file.finish(), finished(&mut server, b"bytes"));
+            assert_eq!(written, Ok(5));
+        }
     }
 
     #[tokio::test]
-    async fn an_upload_starts_where_files_have_no_numbers() {
+    async fn an_upload_is_made_where_the_questions_about_it_are_refused() {
         let (engine, mut server) = connected(Script::default()).await;
         let name = path("a");
-        let (opened, asked) = tokio::join!(engine.create_exclusive(&name), async {
-            made(&mut server, 0).await;
-            assert_eq!(server.removed().await.name, "a");
-            let asked = server.opened(OPEN).await;
-            server.numbered(0).await;
-            let named = server.question(InfoType::File, 48).await;
-            server.refuse(&named, NtStatus::NOT_SUPPORTED).await;
-            asked
+        let (opened, ()) = tokio::join!(engine.create_exclusive(&name), async {
+            server.opened(OPEN).await;
+            assert!(server.has_more());
+            server.refuses_the_rest(NtStatus::NOT_SUPPORTED).await;
         });
-        assert_eq!(asked.create_disposition, CreateDisposition::FileCreate);
-        let (dropped, id) = (opened.map(drop), server.closed().await);
-        assert_eq!((dropped, id), (Ok(()), OPEN));
+        let mut file = opened.unwrap();
+        assert_eq!(file.write(b"bytes").await, Ok(()));
+        let (written, ()) = tokio::join!(file.finish(), finished(&mut server, b"bytes"));
+        assert_eq!(written, Ok(5));
+    }
+
+    /// The library says in words how much was written, so all this knows is
+    /// that the answer is not one to go on from.
+    #[tokio::test]
+    async fn an_upload_the_server_cut_short_is_not_finished() {
+        let (engine, mut server) = connected(Script::default()).await;
+        let name = path("a");
+        let (opened, ()) = tokio::join!(engine.create_exclusive(&name), made(&mut server, 7));
+        let mut file = opened.unwrap();
+        assert_eq!(file.write(b"bytes").await, Ok(()));
+        let (written, ()) = tokio::join!(file.finish(), async {
+            let (request, ..) = server.write().await;
+            server.wrote(&request, 3).await;
+            assert_eq!(server.closed().await, OPEN);
+        });
+        assert_eq!(written, Err(ShareError::Malformed));
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_is_dropped_or_given_up_closes_its_file() {
+        let (engine, mut server) = connected(Script::default()).await;
+        let name = path("a");
+        for aborts in [false, true] {
+            let (opened, ()) = tokio::join!(engine.create_exclusive(&name), made(&mut server, 7));
+            let file = opened.unwrap();
+            let end = async {
+                if aborts {
+                    file.abort().await;
+                } else {
+                    drop(file);
+                }
+            };
+            let ((), id) = tokio::join!(end, server.closed());
+            assert_eq!(id, OPEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_dies_under_a_message_going_out_is_lost() {
+        const PIPE: usize = 4096;
+        let (engine, mut server) = connected_through(PIPE).await;
+        let (name, bytes) = (path("a"), vec![1; 10 * PIPE]);
+        let (written, ()) = tokio::join!(engine.write_small(&name, &bytes), async {
+            server.hears_a_beginning().await;
+            drop(server);
+        });
+        assert_eq!(written, Err(ShareError::ConnectionLost));
+    }
+
+    /// Every call that takes a path. None of them sends anything, so the
+    /// connection is not at stake.
+    #[tokio::test]
+    async fn a_path_no_request_can_carry_is_refused_before_it_is_sent() {
+        let (engine, mut server) = connected(Script::default()).await;
+        let folders = ["a".repeat(255).as_str()].repeat(127).join("/");
+        // 127 names of 255 units and the separators between them.
+        assert_eq!(folders.len(), 127 * 256 - 1);
+        let fits = path(&format!("{folders}/{}", "b".repeat(255)));
+        assert_eq!(fits.to_string().len(), MAX_PATH_UNITS);
+        assert_eq!(engine.fits(&fits), Ok(()));
+        // Three bytes for each unit make no difference.
+        let wide = path(&fits.to_string().replace('b', "\u{65E5}"));
+        assert_eq!(engine.fits(&wide), Ok(()));
+
+        let (long, short) = (path(&format!("{folders}/{}/c", "b".repeat(254))), path("a"));
+        let refused = ShareError::NameInvalid(NameRefused::PathTooLong);
+        let identity = FileIdentity { volume: 1, file: 1 };
+        let (from, to) = ((&long, &short), (&short, &long));
+        let e = &engine;
+        for (call, answered) in [
+            ("stat", e.stat(&long).await.err()),
+            ("list", e.list_start(&long).await.err()),
+            ("create dir", e.create_dir(&long).await.err()),
+            ("remove file", e.remove_file(&long).await.err()),
+            ("remove dir", e.remove_empty_dir(&long).await.err()),
+            ("remove link", e.remove_link(&long).await.err()),
+            (
+                "rename from",
+                e.rename_no_replace(from.0, from.1).await.err(),
+            ),
+            ("rename to", e.rename_no_replace(to.0, to.1).await.err()),
+            ("replace from", e.rename_replace(from.0, from.1).await.err()),
+            ("replace to", e.rename_replace(to.0, to.1).await.err()),
+            ("link from", e.hard_link(from.0, from.1).await.err()),
+            ("link to", e.hard_link(to.0, to.1).await.err()),
+            ("copy from", e.server_copy(from.0, from.1).await.err()),
+            ("copy to", e.server_copy(to.0, to.1).await.err()),
+            ("steps from", e.start_copy(from.0, from.1).await.err()),
+            ("steps to", e.start_copy(to.0, to.1).await.err()),
+            ("time", e.set_modified(&long, SystemTime::now()).await.err()),
+            ("read-only", e.set_read_only(&long, true).await.err()),
+            ("read", e.open_read(&long).await.err()),
+            ("create", e.create_exclusive(&long).await.err()),
+            ("read small", e.read_small(&long, 9).await.err()),
+            ("write small", e.write_small(&long, b"x").await.err()),
+            (
+                "resume",
+                e.reopen_for_resume(&long, 0, identity).await.err(),
+            ),
+            ("work", e.open_work(&long, WorkOpen::CreateNew).await.err()),
+        ] {
+            assert_eq!(answered, Some(refused.clone()), "{call}");
+        }
+        // The next request is the first the server hears of.
+        let (found, name) = tokio::join!(engine.stat(&short), server.stated(ARCHIVE));
+        assert!(found.is_ok());
+        assert_eq!(name, "a");
+    }
+
+    /// A rename carries two of the longest paths, and a listing asks for no
+    /// more than a frame holds.
+    #[tokio::test]
+    async fn requests_and_what_they_ask_for_fit_the_smallest_frame() {
+        let options = ConnectOptions {
+            max_frame_bytes: 1024 * 1024,
+            ..ConnectOptions::default()
+        };
+        let (connecting, mut server) = connecting(Script::default(), options);
+        let (engine, ()) = tokio::join!(connecting, server.open_share(Script::default()));
+        let engine = engine.unwrap();
+        let folders = ["a".repeat(255).as_str()].repeat(127).join("/");
+        let long = |last: &str| path(&format!("{folders}/{}", last.repeat(255)));
+        let (from, to) = (long("b"), long("c"));
+        let (from_name, to_name) = (
+            from.to_string().replace('/', "\\"),
+            to.to_string().replace('/', "\\"),
+        );
+        let (moved, ()) = tokio::join!(
+            engine.rename_replace(&from, &to),
+            renamed(&mut server, &from_name, &to_name, NtStatus::SUCCESS)
+        );
+        assert_eq!(moved, Ok(()));
+
+        let dir = path("dir");
+        let (cursor, ()) = tokio::join!(engine.list_start(&dir), async {
+            server.stated(FOLDER).await;
+            server.opened(OPEN).await;
+        });
+        let mut cursor = cursor.unwrap();
+        let mut asked = Vec::new();
+        for _ in 0..8 {
+            let (batch, most) =
+                tokio::join!(engine.list_next(&mut cursor), server.listed_full(OPEN));
+            assert!(batch.unwrap().is_some());
+            asked.push(most);
+        }
+        assert!(asked.is_sorted() && asked[0] < asked[7], "{asked:?}");
+        assert_eq!(asked[7], 1024 * 1024 - super::super::FRAME_OVERHEAD);
     }
 
     #[tokio::test]

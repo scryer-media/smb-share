@@ -503,12 +503,13 @@ dependencies = [
 
 [[package]]
 name = "smb2"
-version = "0.44.0"
-source = "git+https://github.com/scryer-media/smb2.git?rev=bd12a6ec4eb3d50b820e3cfd93936dfd002216d8#bd12a6ec4eb3d50b820e3cfd93936dfd002216d8"
+version = "0.45.2"
+source = "git+https://github.com/scryer-media/smb2.git?rev=318674631783ddab05e72dc6de5afa534e9fe1ec#318674631783ddab05e72dc6de5afa534e9fe1ec"
 dependencies = [
  "aes",
  "async-trait",
  "aws-lc-rs",
+ "bytes",
  "ccm",
  "digest",
  "futures-util",

@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use smb2::pack::FileTime;
-use smb2::{DirectoryEntry, DirectoryReader, FileAttributes, FileInfo, FileWriter};
+use smb2::{Bytes, DirectoryEntry, DirectoryReader, FileAttributes, FileInfo, FileWriter};
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::WireEngine;
@@ -29,6 +29,7 @@ struct Opened(Arc<OpenFile>);
 
 impl Ranges for Opened {
     type Room = OwnedSemaphorePermit;
+    type Bytes = Bytes;
 
     fn alive(&self) -> Result<(), ShareError> {
         self.0.engine.alive()
@@ -47,7 +48,7 @@ impl Ranges for Opened {
         &self,
         offset: u64,
         len: u32,
-    ) -> impl Future<Output = Result<Vec<u8>, ShareError>> + Send + 'static {
+    ) -> impl Future<Output = Result<Bytes, ShareError>> + Send + 'static {
         let file = Arc::clone(&self.0);
         async move { file.read(offset, len).await }
     }
@@ -98,6 +99,9 @@ pub(super) struct WireWrite {
     pub(super) file: FileWriter,
     /// Where this writer began. The library counts from there.
     pub(super) base: u64,
+    /// Which file it is, when the server said so as it was created. The
+    /// library knows only what it asked itself.
+    pub(super) identity: Option<smb2::FileIdentity>,
 }
 
 #[async_trait]
@@ -117,7 +121,10 @@ impl EngineWrite for WireWrite {
             .flush_checkpoint()
             .await
             .map_err(|error| self.engine.cause(error))?;
-        Ok((flushed.offset, flushed.identity.map(identity)))
+        Ok((
+            flushed.offset,
+            flushed.identity.or(self.identity).map(identity),
+        ))
     }
 
     fn confirmed(&self) -> u64 {
@@ -126,7 +133,9 @@ impl EngineWrite for WireWrite {
 
     async fn finish(self: Box<Self>) -> Result<u64, ShareError> {
         self.engine.alive()?;
-        let Self { engine, file, base } = *self;
+        let Self {
+            engine, file, base, ..
+        } = *self;
         let written = file.finish().await.map_err(|error| engine.cause(error))?;
         Ok(base.saturating_add(written))
     }

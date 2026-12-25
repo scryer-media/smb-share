@@ -66,6 +66,8 @@ impl Default for ReadAhead {
 pub(crate) trait Ranges: Send + Sync {
     /// Held by a request until it is answered.
     type Room: Send + 'static;
+    /// The bytes of one answer, as they came.
+    type Bytes: AsRef<[u8]> + Into<Vec<u8>> + Send + 'static;
 
     /// Refuses a call when the connection is already gone.
     fn alive(&self) -> Result<(), ShareError>;
@@ -78,33 +80,35 @@ pub(crate) trait Ranges: Send + Sync {
         &self,
         offset: u64,
         len: u32,
-    ) -> impl Future<Output = Result<Vec<u8>, ShareError>> + Send + 'static;
+    ) -> impl Future<Output = Result<Self::Bytes, ShareError>> + Send + 'static;
 }
 
 /// One request. Dropping it ends its task.
-struct Part {
+struct Part<B> {
     len: u32,
-    task: JoinHandle<Result<Vec<u8>, ShareError>>,
+    task: JoinHandle<Result<B, ShareError>>,
 }
 
-impl Drop for Part {
+impl<B> Drop for Part<B> {
     fn drop(&mut self) {
         self.task.abort();
     }
 }
 
-pub(crate) struct Window<S> {
+pub(crate) struct Window<S: Ranges> {
     source: S,
     /// The file's length when it was opened. Nothing past it is asked for.
     size: u64,
     limit: u32,
     /// Where the next byte to hand out is in the file.
     at: u64,
-    /// Bytes from `at`, after the first `used`, which are handed out already.
-    held: Vec<u8>,
+    /// Bytes from `at`, in the answers they came in and in the order of the
+    /// file. The first `used` of the first answer are handed out already. None
+    /// is empty.
+    held: VecDeque<S::Bytes>,
     used: usize,
     /// The requests for what follows `held`, in the order of the file.
-    parts: VecDeque<Part>,
+    parts: VecDeque<Part<S::Bytes>>,
     /// The end of the last part.
     asked: u64,
     /// The bytes handed out in a row since the last jump.
@@ -122,7 +126,7 @@ impl<S: Ranges> Window<S> {
             size,
             limit: ReadAhead::default().limit(),
             at: 0,
-            held: Vec::new(),
+            held: VecDeque::new(),
             used: 0,
             parts: VecDeque::new(),
             asked: 0,
@@ -147,7 +151,7 @@ impl<S: Ranges> Window<S> {
     /// Lets go of what was asked for and not handed out.
     pub(crate) fn forget(&mut self) {
         self.parts.clear();
-        self.held = Vec::new();
+        self.held.clear();
         self.used = 0;
         self.asked = self.at;
         self.cut = false;
@@ -173,7 +177,8 @@ impl<S: Ranges> Window<S> {
     }
 
     fn in_hand(&self) -> usize {
-        self.held.len().saturating_sub(self.used)
+        let held: usize = self.held.iter().map(|bytes| bytes.as_ref().len()).sum();
+        held.saturating_sub(self.used)
     }
 
     /// Up to `len` bytes from `offset`; fewer only at the end of the file.
@@ -284,40 +289,53 @@ impl<S: Ranges> Window<S> {
     }
 
     /// Puts the bytes of a request for `asked` behind those in hand.
-    fn take(&mut self, bytes: Vec<u8>, asked: u32) {
-        if bytes.len() < usize::try_from(asked).unwrap_or(usize::MAX) {
+    fn take(&mut self, bytes: S::Bytes, asked: u32) {
+        let len = bytes.as_ref().len();
+        if len < usize::try_from(asked).unwrap_or(usize::MAX) {
             // The file was cut since it was opened, and what was asked for
             // after this has no place any more.
             self.cut = true;
             self.parts.clear();
         }
-        if self.in_hand() == 0 {
-            self.held = bytes;
-        } else {
-            self.held.drain(..self.used);
-            self.held.extend_from_slice(&bytes);
+        if len > 0 {
+            self.held.push_back(bytes);
         }
-        self.used = 0;
     }
 
     /// The next `wanted` bytes, or all in hand when they are fewer.
     fn hand_out(&mut self, wanted: usize) -> Vec<u8> {
-        let count = self.in_hand().min(wanted);
-        let bytes = if self.used == 0 && count == self.held.len() {
-            std::mem::take(&mut self.held)
-        } else {
-            let end = self.used.saturating_add(count);
-            let bytes = self.held.get(self.used..end).unwrap_or_default().to_vec();
-            self.used = end;
-            if end == self.held.len() {
-                self.held = Vec::new();
-                self.used = 0;
-            }
-            bytes
+        let first = self.held.front().map_or(0, |bytes| bytes.as_ref().len());
+        // One answer that is all there is to hand out goes as it came.
+        let is_all = first == wanted || (first < wanted && self.held.len() == 1);
+        let bytes = match self.held.pop_front_if(|_| self.used == 0 && is_all) {
+            Some(answer) => answer.into(),
+            None => self.copied(self.in_hand().min(wanted)),
         };
-        let count = u64::try_from(count).unwrap_or(u64::MAX);
+        let count = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         self.at = self.at.saturating_add(count);
         self.run = self.run.saturating_add(count);
+        bytes
+    }
+
+    /// The next `count` bytes in one piece. Lets go of each answer that is
+    /// used up.
+    fn copied(&mut self, count: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(count);
+        while let Some(front) = self.held.front() {
+            let front = front.as_ref();
+            let left = count.saturating_sub(bytes.len());
+            if left == 0 {
+                break;
+            }
+            let end = self.used.saturating_add(left).min(front.len());
+            bytes.extend_from_slice(front.get(self.used..end).unwrap_or_default());
+            if end == front.len() {
+                self.held.pop_front();
+                self.used = 0;
+            } else {
+                self.used = end;
+            }
+        }
         bytes
     }
 }
@@ -370,6 +388,7 @@ mod tests {
 
     impl Ranges for Near {
         type Room = OwnedSemaphorePermit;
+        type Bytes = Vec<u8>;
 
         fn alive(&self) -> Result<(), ShareError> {
             if self.lost.load(Ordering::SeqCst) {
@@ -534,8 +553,22 @@ mod tests {
                 all.extend_from_slice(&read);
             }
             assert!(all == content(0, u32::try_from(size).unwrap()), "{len}");
-            assert_eq!((window.parts.len(), window.held.capacity()), (0, 0));
+            assert_eq!((window.parts.len(), window.held.len()), (0, 0));
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_a_call_takes_whole_is_handed_over_and_not_copied() {
+        let (mut window, mut far) = window(units(100), ReadAhead::Exact);
+        let bytes = content(0, U);
+        let came = bytes.as_ptr();
+        let (read, ()) = within(async {
+            tokio::join!(window.read_at(0, U), async {
+                far.next().await.answer_with(Ok(bytes));
+            })
+        })
+        .await;
+        assert_eq!(read.map(|read| read.as_ptr()), Ok(came));
     }
 
     #[tokio::test]
@@ -751,7 +784,7 @@ mod tests {
             window.read_at(units(2), U).await,
             Err(ShareError::ConnectionLost)
         );
-        assert_eq!((window.parts.len(), window.held.capacity()), (0, 0));
+        assert_eq!((window.parts.len(), window.held.len()), (0, 0));
     }
 
     #[tokio::test]

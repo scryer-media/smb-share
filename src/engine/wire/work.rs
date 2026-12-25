@@ -17,14 +17,14 @@ use smb2::msg::create::{CreateDisposition, CreateRequest, CreateResponse, ShareA
 use smb2::msg::flush::FlushRequest;
 use smb2::msg::ioctl::{IoctlRequest, SMB2_0_IOCTL_IS_FSCTL};
 use smb2::msg::query_info::{InfoType, QueryInfoRequest, QueryInfoResponse};
-use smb2::msg::read::{ReadRequest, ReadResponse};
+use smb2::msg::read::ReadRequest;
 use smb2::msg::set_info::SetInfoRequest;
 use smb2::msg::write::{WriteRequest, WriteResponse};
 use smb2::pack::{FileTime, Pack, ReadCursor, Unpack};
 use smb2::types::flags::FileAccessMask;
 use smb2::types::status::NtStatus;
 use smb2::types::{Command, CreditCharge, FileId};
-use smb2::{FileAttributes, UPLOAD_CHUNK_SIZE};
+use smb2::{Bytes, FileAttributes, UPLOAD_CHUNK_SIZE};
 use tokio::sync::{OwnedRwLockReadGuard, OwnedSemaphorePermit, RwLock};
 use tokio::task::JoinHandle;
 
@@ -265,6 +265,28 @@ fn cost(charge: u16, ceiling: Option<u16>) -> u32 {
     (u32::from(charge) * window).div_ceil(funded).min(window)
 }
 
+/// The bytes a reply to a read brought, as a view of the reply. The library
+/// has this for itself only, and what it offers instead copies them.
+///
+/// The layout is a structure size, the data's offset, the data's length, eight
+/// bytes that say nothing here, and the data.
+fn data(body: &Bytes) -> Result<Bytes, ShareError> {
+    const STRUCTURE_SIZE: [u8; 2] = 17_u16.to_le_bytes();
+    const BEGINS: usize = 16;
+    if body.get(..2) != Some(&STRUCTURE_SIZE) {
+        return Err(ShareError::Malformed);
+    }
+    let len = body
+        .get(4..8)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_le_bytes)
+        .and_then(|len| usize::try_from(len).ok())
+        .ok_or(ShareError::Malformed)?;
+    let end = BEGINS.checked_add(len).filter(|end| *end <= body.len());
+    let end = end.ok_or(ShareError::Malformed)?;
+    Ok(body.slice(BEGINS..end))
+}
+
 /// The value of a task that was not cancelled. Only a runtime that is shutting
 /// down ends one early.
 pub(super) async fn finished<T>(task: JoinHandle<Result<T, ShareError>>) -> Result<T, ShareError> {
@@ -301,14 +323,17 @@ impl OpenFile {
         is_whole(sent, wrote)
     }
 
-    /// Up to `len` bytes; fewer only at the end of the file.
-    pub(super) async fn read(&self, offset: u64, len: u32) -> Result<Vec<u8>, ShareError> {
-        let mut bytes = Vec::new();
+    /// Up to `len` bytes; fewer only at the end of the file. They are the
+    /// reply's own unless it takes more than one reply.
+    pub(super) async fn read(&self, offset: u64, len: u32) -> Result<Bytes, ShareError> {
+        let mut first = Bytes::new();
+        // Everything so far, once that is more than the first reply brought.
+        let mut all = Vec::new();
         loop {
-            let have = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            let have = u32::try_from(first.len().max(all.len())).unwrap_or(u32::MAX);
             let left = len.saturating_sub(have);
             if left == 0 {
-                return Ok(bytes);
+                break;
             }
             let at = offset.saturating_add(u64::from(have));
             let request = read_request(self.id, at, left);
@@ -317,20 +342,31 @@ impl OpenFile {
                 .ask(Command::Read, &request, charge(left))
                 .await?;
             if reply.header.status == NtStatus::END_OF_FILE {
-                return Ok(bytes);
+                break;
             }
-            let ReadResponse { mut data, .. } = self.engine.answer(Command::Read, &reply)?;
+            if reply.header.status != NtStatus::SUCCESS {
+                return Err(convert::status(Command::Read, reply.header.status));
+            }
+            let mut data = data(&reply.body)?;
             if data.is_empty() {
-                return Ok(bytes);
+                break;
             }
             // A server may answer with more than it was asked for.
             data.truncate(usize::try_from(left).unwrap_or(usize::MAX));
-            if bytes.is_empty() {
-                bytes = data;
+            if first.is_empty() {
+                first = data;
             } else {
-                bytes.extend_from_slice(&data);
+                if all.is_empty() {
+                    all.extend_from_slice(&first);
+                }
+                all.extend_from_slice(&data);
             }
         }
+        Ok(if all.is_empty() {
+            first
+        } else {
+            Bytes::from(all)
+        })
     }
 
     pub(super) fn id(&self) -> FileId {
@@ -606,7 +642,7 @@ impl EngineWork for WireWork {
         let engine = &self.file.engine;
         engine.alive()?;
         let held = self.shared().await;
-        let mut parts: VecDeque<(u32, JoinHandle<Result<Vec<u8>, ShareError>>)> = VecDeque::new();
+        let mut parts: VecDeque<(u32, JoinHandle<Result<Bytes, ShareError>>)> = VecDeque::new();
         let (mut asked, mut read) = (0, 0);
         loop {
             if asked < into.len() && parts.len() < PARTS {
@@ -713,6 +749,9 @@ impl EngineWork for WireWork {
 
 #[cfg(test)]
 mod tests {
+    use smb2::msg::read::ReadResponse;
+    use smb2::pack::WriteCursor;
+
     use super::super::scripted::{Asked, FILE, MAX_TRANSFER, Script, Server, VOLUME, connected};
     use super::*;
     use crate::engine::Engine;
@@ -750,6 +789,46 @@ mod tests {
     ) -> JoinHandle<Result<(), ShareError>> {
         let file = Arc::clone(file);
         tokio::spawn(async move { file.write_at(offset, &bytes).await })
+    }
+
+    /// The library's own reader of these replies copies the bytes. This one
+    /// has to take and refuse the same replies.
+    #[test]
+    fn a_reply_is_read_in_place_as_the_library_reads_it() {
+        let mut packed = WriteCursor::new();
+        ReadResponse {
+            data_offset: READ_DATA_OFFSET,
+            data_remaining: 0,
+            flags: 0,
+            data: (0..100).collect(),
+        }
+        .pack(&mut packed);
+        let whole = packed.into_inner();
+        let changed = |at: usize, to: &[u8]| {
+            let mut body = whole.clone();
+            body[at..at + to.len()].copy_from_slice(to);
+            body
+        };
+        let mut bodies = vec![
+            changed(0, &[16]),
+            changed(4, &[0; 4]),
+            changed(4, &[0xFF; 4]),
+            [whole.as_slice(), &[0xEE; 7]].concat(),
+        ];
+        bodies.extend((0..=whole.len()).map(|len| whole[..len].to_vec()));
+        for body in bodies {
+            let library = ReadResponse::unpack(&mut ReadCursor::new(&body))
+                .map(|reply| reply.data)
+                .map_err(convert::error);
+            let body = Bytes::from(body);
+            let read = data(&body);
+            if let Ok(read) = &read
+                && !read.is_empty()
+            {
+                assert_eq!(read.as_ptr(), body[16..].as_ptr(), "in place");
+            }
+            assert_eq!(read.map(Vec::from), library, "{} bytes", body.len());
+        }
     }
 
     #[tokio::test]

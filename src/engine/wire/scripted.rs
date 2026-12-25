@@ -163,7 +163,20 @@ async fn connecting_over(
 
 /// Both ends of a connection on which nothing is said yet.
 pub(super) fn dialled(grant: u16) -> (Near, Server) {
-    let (near, far) = tokio::io::duplex(PIPE);
+    dialled_through(grant, PIPE)
+}
+
+/// A share open on a server that has at most `pipe` bytes on their way to it.
+pub(super) async fn connected_through(pipe: usize) -> (WireEngine, Server) {
+    let script = Script::default();
+    let (near, mut server) = dialled_through(script.grant, pipe);
+    let connecting = connecting_over(near, script, ConnectOptions::default());
+    let (engine, ()) = tokio::join!(connecting, server.open_share(script));
+    (engine.expect("the share opens"), server)
+}
+
+fn dialled_through(grant: u16, pipe: usize) -> (Near, Server) {
+    let (near, far) = tokio::io::duplex(pipe);
     let server = Server {
         stream: far,
         grant,
@@ -272,6 +285,11 @@ impl Server {
     /// Whether the client closes the connection with nothing more to say.
     pub(super) async fn hears_no_more(&mut self) -> bool {
         self.waiting.is_empty() && self.stream.read_u8().await.is_err()
+    }
+
+    /// Waits for a message to begin, and leaves the rest of it.
+    pub(super) async fn hears_a_beginning(&mut self) {
+        self.stream.read_u32().await.expect("a message");
     }
 
     pub(super) async fn hang_up(&mut self) {
@@ -681,6 +699,30 @@ impl Server {
         let output_buffer = pack_entries(asked.file_information_class, &entries).unwrap();
         self.answer(&request, &QueryDirectoryResponse { output_buffer })
             .await;
+    }
+
+    /// Expects the next part of a listing, and answers with all the entries it
+    /// has room for. Returns how much that is, in bytes.
+    pub(super) async fn listed_full(&mut self, file: FileId) -> u32 {
+        /// What an entry with a name of 255 units takes at most.
+        const ENTRY: u32 = 616;
+        let request = self.next().await;
+        let Asked::QueryDirectory(asked) = &request.asked else {
+            panic!("not a listing");
+        };
+        assert_eq!(asked.file_id, file);
+        let room = asked.output_buffer_length;
+        let entry = DirectoryInfoEntry {
+            file_attributes: FileAttributes::NORMAL,
+            file_id: Some(1),
+            file_name: "a".repeat(255),
+            ..DirectoryInfoEntry::default()
+        };
+        let entries = vec![entry; (room / ENTRY) as usize];
+        let output_buffer = pack_entries(asked.file_information_class, &entries).unwrap();
+        self.answer(&request, &QueryDirectoryResponse { output_buffer })
+            .await;
+        room
     }
 
     /// Expects a removal, and carries it out.

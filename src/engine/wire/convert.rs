@@ -62,6 +62,8 @@ pub(super) fn error(error: Error) -> ShareError {
         // This server does not serve the share.
         Error::ShareRedirected { .. } => ShareError::ShareNotFound,
 
+        // Also a write of the library's own that the server cut short. How
+        // much of it was written is told only in words.
         Error::InvalidData { .. } => ShareError::Malformed,
 
         // From calls this crate never makes.
@@ -221,6 +223,8 @@ fn command(command: WireCommand) -> Command {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -376,7 +380,36 @@ mod tests {
         let table = [
             (Error::Disconnected, ShareError::ConnectionLost),
             (Error::SessionExpired, ShareError::ConnectionLost),
+            (
+                Error::SendFailed {
+                    command: WireCommand::Write,
+                    source: std::io::Error::other(""),
+                },
+                ShareError::ConnectionLost,
+            ),
             (Error::Timeout, ShareError::ServerUnresponsive),
+            (
+                Error::SendTimeout {
+                    command: WireCommand::Write,
+                    bytes: 1,
+                    waited: Duration::ZERO,
+                },
+                ShareError::ServerUnresponsive,
+            ),
+            (
+                Error::CreditStarvation {
+                    needed: 1,
+                    available: 0,
+                    waited: Duration::ZERO,
+                },
+                ShareError::ServerUnresponsive,
+            ),
+            (
+                Error::ServerUnresponsive {
+                    silent_for: Duration::ZERO,
+                },
+                ShareError::ServerUnresponsive,
+            ),
             (
                 Error::Auth {
                     message: String::new(),

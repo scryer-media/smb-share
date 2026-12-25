@@ -1362,6 +1362,7 @@ struct Opened {
 
 impl Ranges for Opened {
     type Room = ();
+    type Bytes = Vec<u8>;
 
     fn alive(&self) -> Result<(), ShareError> {
         self.link.state().map(drop)

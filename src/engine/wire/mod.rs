@@ -42,6 +42,8 @@ pub(crate) struct WireEngine {
     host: Arc<str>,
     fault: FrameFault,
     capabilities: Capabilities,
+    /// The most bytes a reply may carry and still fit a frame.
+    largest_reply: u32,
     /// The share's volume, asked for once. `None` when the server will not
     /// say.
     volume: Arc<OnceCell<Option<u64>>>,
@@ -269,6 +271,7 @@ async fn attempt(
         host: Arc::from(target.host.as_str()),
         fault,
         capabilities,
+        largest_reply: largest,
         volume: Arc::new(OnceCell::new()),
         window: Arc::new(Semaphore::new(work::WINDOW)),
     })))
