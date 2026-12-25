@@ -494,13 +494,17 @@ impl ReadHandle {
     ///
     /// Calls that follow one another through the file are answered faster:
     /// from the second on, the handle also asks for what comes next, as its
-    /// [`ReadAhead`] allows. A call for any other offset lets go of that and
-    /// asks for its own bytes only. A failure to read ahead is the answer of
-    /// the call that reaches it, and the call after that asks again.
+    /// [`ReadAhead`] allows. A call may pass over a part of that and keeps the
+    /// rest, and one may step back inside the answer the last call ended in.
+    /// Any other lets go of it all and asks for its own bytes only, save that
+    /// calls no more than 16 KiB apart go on from each other. A failure to read
+    /// ahead is the answer of the call that reaches it, and the call after that
+    /// asks again.
     ///
-    /// Bytes read ahead are as they were when they were asked for. After
-    /// [`facts`](Self::facts), or a call for another offset, none of those are
-    /// left.
+    /// Bytes read ahead are as they were when they were asked for, so what is
+    /// written to the file meanwhile, by whomever, may not be in them. After
+    /// [`facts`](Self::facts), a failure, or a call before or past what was
+    /// asked for, none of those are left.
     ///
     /// Overlapping calls take turns, so they are in order when they were made
     /// in order.

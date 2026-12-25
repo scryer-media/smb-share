@@ -1244,6 +1244,47 @@ async fn calls_here_and_there_make_one_request_each() {
 }
 
 #[tokio::test]
+async fn whole_requests_here_and_there_make_one_request_each() {
+    let (memory, share, dir) = fresh().await;
+    let (file, bytes) = long_file(&share, &dir).await;
+    let reader = share.open_read(&file).await.expect("open");
+    let before = memory.read_requests();
+    let piece = PIECE as usize;
+    for step in 0..160 {
+        let offset = step * 700_001 % (bytes.len() - piece);
+        let read = reader.read_at(offset as u64, PIECE).await.expect("read");
+        assert!(read == bytes[offset..offset + piece]);
+    }
+    assert_eq!(memory.read_requests() - before, 160);
+}
+
+#[tokio::test]
+async fn short_gaps_are_read_over_and_facts_let_go_of_them_too() {
+    let (memory, share, dir) = fresh().await;
+    let (file, bytes) = long_file(&share, &dir).await;
+    let reader = share.open_read(&file).await.expect("open");
+    let before = memory.read_requests();
+    let mut at = 0;
+    for _ in 0..100 {
+        let read = reader.read_at(at as u64, 1000).await.expect("read");
+        assert!(read == bytes[at..at + 1000]);
+        at += 5000;
+    }
+    let requests = memory.read_requests() - before;
+    assert!(requests < 20, "{requests}");
+    let new = vec![0xA5; bytes.len()];
+    let writer = work(&share, &file, WorkOpen::Existing).await;
+    writer.write_at(0, &new).await.expect("write");
+    writer.close().await.expect("close");
+    reader.facts().await.expect("facts");
+    for _ in 0..3 {
+        let read = reader.read_at(at as u64, 1000).await.expect("read");
+        assert!(read == new[at..at + 1000]);
+        at += 5000;
+    }
+}
+
+#[tokio::test]
 async fn an_exact_reader_makes_no_request_of_its_own() {
     let (memory, share, dir) = fresh().await;
     let (file, bytes) = long_file(&share, &dir).await;

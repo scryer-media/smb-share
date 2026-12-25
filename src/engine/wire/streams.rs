@@ -498,6 +498,57 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn short_calls_in_order_become_long_requests_that_are_funded() {
+        const PARTS: u64 = 40;
+        const PIECE: u32 = MAX_TRANSFER / 8;
+        within(async {
+            let script = Script {
+                grant: 4,
+                ..Script::default()
+            };
+            let (engine, mut server) = connected(script).await;
+            let name = SharePath::parse("file", NamePolicy::Refuse).unwrap();
+            let (opened, _) = tokio::join!(
+                engine.open_read(&name),
+                server.opened_with(FILE, part(PARTS))
+            );
+            let mut reader = opened.unwrap();
+            server.set_grant(8);
+            let reading = async {
+                for piece in 0..PARTS * 8 {
+                    let offset = piece * u64::from(PIECE);
+                    let read = reader.read_at(offset, PIECE).await.unwrap();
+                    let same = |&byte| byte == (piece / 8) as u8 + 1;
+                    assert!(read.len() == PIECE as usize && read.iter().all(same));
+                }
+                reader.close().await;
+            };
+            let serving = async {
+                let (mut at, mut longest, mut requests) = (0, 0, 0);
+                while at < part(PARTS) {
+                    let request = server.next().await;
+                    let Asked::Read(asked) = &request.asked else {
+                        panic!("not a read");
+                    };
+                    assert_eq!(asked.offset, at);
+                    assert!(asked.length <= MAX_TRANSFER);
+                    at += u64::from(asked.length);
+                    longest = longest.max(asked.length);
+                    requests += 1;
+                    let bytes = (asked.offset..at).map(|at| (at / part(1)) as u8 + 1);
+                    let bytes = bytes.collect();
+                    server.read(&request, bytes).await;
+                }
+                assert!(longest >= 4 * PIECE, "{longest}");
+                assert!(requests < PARTS * 5, "{requests}");
+                assert_eq!(server.closed().await, FILE);
+            };
+            tokio::join!(reading, serving);
+        })
+        .await;
+    }
+
     #[test]
     fn times_survive_the_way_there_and_back() {
         for at in [

@@ -8,6 +8,7 @@
 //! | `read` | path, bytes a read, readers, connections, and the most to read ahead if not the default |
 //! | `work-read` | path, bytes a read |
 //! | `probe` | path, spots, bytes asked for at each, bytes fetched at least |
+//! | `parse` | path, headers: a media file's start and end, then small reads with short gaps between them |
 //! | `upload` | path, length, bytes a write, `size` or `readback` |
 //! | `sessions-read` | folder, files, bytes a read, sessions |
 //! | `sessions-upload` | folder, files, bytes a file, bytes a write, sessions |
@@ -536,6 +537,32 @@ async fn probe(rig: &Rig, from: &str, spots: u64, asked: u32, fetch: u32) {
     .await;
 }
 
+/// Reads as one that looks for the parts of a media file does: its start, its
+/// end, its start again, and then 4 KiB at each of `headers` places a little
+/// further on every time.
+async fn parse(rig: &Rig, from: &str, headers: u64) {
+    const ENDS: u32 = 64 * 1024;
+    const HEADER: u32 = 4 * 1024;
+    let share = rig.connect().await;
+    let file = share.open_read(&path(from)).await.unwrap();
+    let mut calls = vec![(0, ENDS), (file.size() - u64::from(ENDS), ENDS), (0, ENDS)];
+    let mut at = file.size() / 2;
+    for header in 0..headers {
+        calls.push((at, HEADER));
+        at += u64::from(HEADER) + 1024 + header * 1237 % 6000;
+    }
+    let name = format!("parse headers={headers}");
+    rig.measure(&name, calls.len() as u64, async {
+        let mut got = 0;
+        for (offset, len) in calls {
+            got += file.read_at(offset, len).await.unwrap().len() as u64;
+        }
+        got
+    })
+    .await;
+    file.close().await;
+}
+
 async fn upload(rig: &Rig, to: &str, length: u64, piece: usize, verify: Verify) {
     let share = rig.connect().await;
     let bytes = noise(piece);
@@ -811,6 +838,7 @@ async fn run(case: &str, rig: &Rig, arguments: &[String]) {
         }
         "work-read" => work_read(rig, text(0), small_number(1) as usize).await,
         "probe" => probe(rig, text(0), number(1), small_number(2), small_number(3)).await,
+        "parse" => parse(rig, text(0), number(1)).await,
         "upload" => {
             let verify = match text(3) {
                 "size" => Verify::SizeOnly,
